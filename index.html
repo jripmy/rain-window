@@ -1,0 +1,925 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Rain Window</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Rain Window">
+<meta name="theme-color" content="#2a3540">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    width: 100vw; height: 100vh;
+    overflow: hidden;
+    background: #2a3540;
+    font-family: Georgia, serif;
+    overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none;
+  }
+  #scene {
+    position: relative; width: 100%; height: 100%;
+    overflow: hidden;
+  }
+  #bg-canvas, #drop-canvas {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+  }
+  #drop-canvas { z-index: 3; touch-action: none; }
+  #hud {
+    position: absolute; top: 0; left: 0; right: 0;
+    z-index: 10; pointer-events: none;
+    display: flex; justify-content: space-between; align-items: flex-start;
+    padding: calc(16px + env(safe-area-inset-top, 0px)) 20px 16px;
+  }
+  #lives-display { display: flex; gap: 6px; align-items: center; }
+  .life-dot {
+    width: 13px; height: 13px; border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, rgba(255,255,255,0.95), rgba(255,179,209,0.75) 40%, rgba(210,90,130,0.55));
+    box-shadow: 0 1px 4px rgba(0,0,0,0.35), inset 0 -1px 2px rgba(120,30,60,0.4);
+    transition: opacity 0.3s;
+  }
+  .life-dot.lost { opacity: 0.18; box-shadow: none; }
+  #level-display {
+    font-size: 13px; letter-spacing: 0.14em; text-transform: uppercase;
+    color: rgba(255,255,255,0.55); font-style: italic;
+    text-shadow: 0 1px 3px rgba(0,0,0,0.4);
+  }
+  #progress-bar-wrap {
+    position: absolute; bottom: env(safe-area-inset-bottom, 0px); left: 0; right: 0;
+    height: 5px; background: rgba(255,255,255,0.10); z-index: 10;
+    pointer-events: none;
+  }
+  #progress-bar {
+    height: 100%; width: 0%;
+    background: linear-gradient(to right, #f9c8db, #e8608a);
+    box-shadow: 0 0 8px rgba(232,96,138,0.6);
+    transition: width 0.3s;
+  }
+  #overlay {
+    position: absolute; inset: 0; z-index: 20;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: rgba(30,42,52,0.55);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    transition: opacity 0.4s;
+  }
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+  #overlay h1 {
+    font-size: clamp(26px, 6vw, 46px);
+    color: rgba(255,255,255,0.92); letter-spacing: 0.04em;
+    margin-bottom: 10px; text-align: center;
+    text-shadow: 0 2px 12px rgba(0,0,0,0.4);
+  }
+  #overlay p {
+    font-size: clamp(13px, 2.5vw, 17px);
+    color: rgba(255,255,255,0.65); margin-bottom: 30px;
+    text-align: center; max-width: 320px; line-height: 1.6;
+    font-style: italic;
+  }
+  #overlay button {
+    padding: 14px 36px; border: none; border-radius: 30px;
+    background: linear-gradient(135deg, #f9a8c9, #e8608a);
+    color: white; font-size: 16px; letter-spacing: 0.08em;
+    cursor: pointer; font-family: Georgia, serif;
+    box-shadow: 0 4px 18px rgba(232,96,138,0.45);
+    pointer-events: all;
+  }
+</style>
+</head>
+<body>
+<div id="scene">
+  <canvas id="bg-canvas"></canvas>
+  <canvas id="drop-canvas"></canvas>
+  <div id="hud">
+    <div id="lives-display"></div>
+    <div id="level-display">Level 1</div>
+  </div>
+  <div id="progress-bar-wrap"><div id="progress-bar"></div></div>
+  <div id="overlay">
+    <h1 id="overlay-title">Rain Window</h1>
+    <p id="overlay-msg">Drag your glowing raindrop to swallow smaller drops.<br>Dodge the red-tinged hunters and the bird poop!<br>Grow heavy enough to slide away.</p>
+    <button id="overlay-btn">Play 🌧️</button>
+  </div>
+</div>
+
+<script>
+const bgCanvas   = document.getElementById('bg-canvas');
+const dropCanvas = document.getElementById('drop-canvas');
+const bCtx = bgCanvas.getContext('2d');
+const dCtx = dropCanvas.getContext('2d');
+const overlay      = document.getElementById('overlay');
+const overlayTitle = document.getElementById('overlay-title');
+const overlayMsg   = document.getElementById('overlay-msg');
+const overlayBtn   = document.getElementById('overlay-btn');
+const livesEl      = document.getElementById('lives-display');
+const levelEl      = document.getElementById('level-display');
+const progressBar  = document.getElementById('progress-bar');
+
+let W, H, DPR = Math.min(window.devicePixelRatio || 1, 2);
+// Offscreen: the sharp scene, and a slightly-blurred brightened copy that drops refract
+const sceneCanvas   = document.createElement('canvas');
+const refractCanvas = document.createElement('canvas');
+
+function resize() {
+  W = window.innerWidth; H = window.innerHeight;
+  for (const c of [bgCanvas, dropCanvas, sceneCanvas, refractCanvas]) {
+    c.width = W * DPR; c.height = H * DPR;
+  }
+  bgCanvas.style.width = dropCanvas.style.width = W + 'px';
+  bgCanvas.style.height = dropCanvas.style.height = H + 'px';
+  dCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  buildBackground();
+}
+
+// ─── SCENE ────────────────────────────────────────────────────────────────────
+// A dusk drive in the rain: grey sky, dark treeline, wet road, the car ahead
+// with glowing taillights. Painted sharp once, blurred for the backdrop, and
+// sampled (flipped + brightened) inside every drop for lens refraction.
+function paintScene(ctx) {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const hz = H * 0.58;
+
+  const sg = ctx.createLinearGradient(0, 0, 0, hz);
+  sg.addColorStop(0, '#5c6d80');
+  sg.addColorStop(0.55, '#8496a6');
+  sg.addColorStop(1, '#b9bfb9');
+  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, hz + 2);
+
+  // Warm break in the clouds near the horizon
+  const hg = ctx.createRadialGradient(W*0.46, hz*0.96, 0, W*0.46, hz*0.96, W*0.42);
+  hg.addColorStop(0, 'rgba(236,208,166,0.5)');
+  hg.addColorStop(1, 'rgba(236,208,166,0)');
+  ctx.fillStyle = hg; ctx.fillRect(0, 0, W, hz + 2);
+
+  // Heavy cloud masses — strong tonal variation so drop lenses have something
+  // to refract even high in the sky
+  const clouds = [
+    [0.12,0.10,0.30,'42,54,68',0.65],[0.5,0.05,0.36,'38,48,62',0.7],
+    [0.85,0.12,0.28,'46,58,72',0.6],[0.3,0.22,0.22,'56,68,82',0.55],
+    [0.7,0.25,0.24,'50,62,76',0.55],[0.22,0.16,0.14,'214,224,232',0.5],
+    [0.6,0.14,0.16,'222,230,236',0.45],[0.92,0.28,0.13,'210,222,230',0.4],
+    [0.42,0.33,0.18,'200,214,224',0.4],[0.05,0.3,0.15,'48,60,74',0.5]
+  ];
+  for (const c of clouds) {
+    const cg = ctx.createRadialGradient(W*c[0], H*c[1], 0, W*c[0], H*c[1], W*c[2]);
+    cg.addColorStop(0, `rgba(${c[3]},${c[4]})`);
+    cg.addColorStop(1, `rgba(${c[3]},0)`);
+    ctx.fillStyle = cg;
+    ctx.save(); ctx.translate(W*c[0], H*c[1]); ctx.scale(1, 0.45); ctx.translate(-W*c[0], -H*c[1]);
+    ctx.beginPath(); ctx.arc(W*c[0], H*c[1], W*c[2], 0, Math.PI*2); ctx.fill(); ctx.restore();
+  }
+
+  // Wet road
+  const gg = ctx.createLinearGradient(0, hz, 0, H);
+  gg.addColorStop(0, '#6e746e');
+  gg.addColorStop(0.3, '#4d5452');
+  gg.addColorStop(1, '#2c3336');
+  ctx.fillStyle = gg; ctx.fillRect(0, hz, W, H - hz);
+
+  // Treeline along the horizon + dark verge masses in the lower corners
+  ctx.fillStyle = 'rgba(52,66,52,0.9)';
+  for (const t of [[0.06,34],[0.16,46],[0.27,30],[0.7,38],[0.8,52],[0.9,40],[0.98,30]]) {
+    const tx = W*t[0], tr = t[1];
+    ctx.beginPath(); ctx.arc(tx, hz - tr*0.5, tr, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(tx - tr*0.6, hz - tr*0.2, tr*0.7, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(tx + tr*0.6, hz - tr*0.2, tr*0.7, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.fillStyle = 'rgba(30,40,32,0.95)';
+  ctx.beginPath(); ctx.ellipse(W*0.02, H*1.02, W*0.3, H*0.3, 0.3, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(W*0.99, H*1.05, W*0.34, H*0.34, -0.3, 0, Math.PI*2); ctx.fill();
+
+  // The car ahead — dark silhouette with glowing taillights
+  const cx = W*0.5, cw = Math.min(W*0.34, 300), cy = hz - cw*0.02;
+  ctx.fillStyle = 'rgba(28,32,40,0.92)';
+  ctx.beginPath();
+  ctx.moveTo(cx - cw/2, cy + cw*0.30);
+  ctx.lineTo(cx - cw/2, cy + cw*0.02);
+  ctx.quadraticCurveTo(cx - cw/2, cy - cw*0.10, cx - cw*0.36, cy - cw*0.13);
+  ctx.quadraticCurveTo(cx - cw*0.30, cy - cw*0.30, cx - cw*0.16, cy - cw*0.33);
+  ctx.lineTo(cx + cw*0.16, cy - cw*0.33);
+  ctx.quadraticCurveTo(cx + cw*0.30, cy - cw*0.30, cx + cw*0.36, cy - cw*0.13);
+  ctx.quadraticCurveTo(cx + cw/2, cy - cw*0.10, cx + cw/2, cy + cw*0.02);
+  ctx.lineTo(cx + cw/2, cy + cw*0.30);
+  ctx.closePath(); ctx.fill();
+
+  // Taillights + their glow and road reflections
+  for (const s of [-1, 1]) {
+    const lx = cx + s*cw*0.36, ly = cy - cw*0.02;
+    const glow = ctx.createRadialGradient(lx, ly, 0, lx, ly, cw*0.22);
+    glow.addColorStop(0, 'rgba(255,60,40,0.95)');
+    glow.addColorStop(0.25, 'rgba(255,40,30,0.55)');
+    glow.addColorStop(1, 'rgba(255,30,20,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(lx, ly, cw*0.22, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#ff5040';
+    ctx.beginPath(); ctx.ellipse(lx, ly, cw*0.075, cw*0.05, 0, 0, Math.PI*2); ctx.fill();
+    // wet-road streak
+    const rl = ctx.createLinearGradient(0, cy + cw*0.1, 0, cy + cw*0.9);
+    rl.addColorStop(0, 'rgba(255,60,40,0.4)');
+    rl.addColorStop(1, 'rgba(255,60,40,0)');
+    ctx.fillStyle = rl;
+    ctx.beginPath(); ctx.ellipse(lx, cy + cw*0.5, cw*0.05, cw*0.42, 0, 0, Math.PI*2); ctx.fill();
+  }
+
+  // Street lights: warm sodium bokeh + a few cool ones
+  const lights = [[0.08,0.34,16,'255,190,120',0.9],[0.2,0.4,10,'255,200,140',0.7],
+    [0.86,0.36,14,'255,185,110',0.85],[0.94,0.44,9,'220,230,255',0.6],
+    [0.3,0.3,7,'220,235,255',0.5],[0.65,0.33,8,'255,195,130',0.55]];
+  for (const l of lights) {
+    const lx = W*l[0], ly = H*l[1], lr = l[2];
+    const g = ctx.createRadialGradient(lx, ly, 0, lx, ly, lr*3.2);
+    g.addColorStop(0, `rgba(${l[3]},${l[4]})`);
+    g.addColorStop(0.3, `rgba(${l[3]},${l[4]*0.45})`);
+    g.addColorStop(1, `rgba(${l[3]},0)`);
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(lx, ly, lr*3.2, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = `rgba(${l[3]},${Math.min(1,l[4]+0.1)})`;
+    ctx.beginPath(); ctx.arc(lx, ly, lr*0.55, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+// Static mist of micro-droplets clinging to the glass
+let mist = [];
+function buildBackground() {
+  const sCtx = sceneCanvas.getContext('2d');
+  sCtx.clearRect(0, 0, sceneCanvas.width, sceneCanvas.height);
+  paintScene(sCtx);
+
+  // Refraction source: slightly blurred, brighter, punchier than the sharp scene
+  const rCtx = refractCanvas.getContext('2d');
+  rCtx.setTransform(1, 0, 0, 1, 0, 0);
+  rCtx.clearRect(0, 0, refractCanvas.width, refractCanvas.height);
+  rCtx.filter = `blur(${1.5*DPR}px) brightness(1.26) saturate(1.2)`;
+  rCtx.drawImage(sceneCanvas, 0, 0);
+  rCtx.filter = 'none';
+
+  // Backdrop: heavy out-of-focus blur + glass tint + vignette
+  bCtx.setTransform(1, 0, 0, 1, 0, 0);
+  bCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+  bCtx.filter = `blur(${14*DPR}px) saturate(1.05)`;
+  // draw scaled up slightly so blur doesn't bleed transparent edges in
+  const pad = 30 * DPR;
+  bCtx.drawImage(sceneCanvas, -pad, -pad, bgCanvas.width + pad*2, bgCanvas.height + pad*2);
+  bCtx.filter = 'none';
+  bCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const tint = bCtx.createLinearGradient(0, 0, 0, H);
+  tint.addColorStop(0, 'rgba(160,180,200,0.10)');
+  tint.addColorStop(1, 'rgba(60,80,100,0.14)');
+  bCtx.fillStyle = tint; bCtx.fillRect(0, 0, W, H);
+  const vg = bCtx.createRadialGradient(W/2, H/2, Math.min(W,H)*0.4, W/2, H/2, Math.max(W,H)*0.75);
+  vg.addColorStop(0, 'rgba(10,18,26,0)');
+  vg.addColorStop(1, 'rgba(10,18,26,0.30)');
+  bCtx.fillStyle = vg; bCtx.fillRect(0, 0, W, H);
+
+  mist = [];
+  const n = Math.floor((W*H)/2600);
+  for (let i = 0; i < n; i++) {
+    mist.push({ x: Math.random()*W, y: Math.random()*H, r: 0.5 + Math.random()*1.7 });
+  }
+  for (const m of mist) {
+    bCtx.fillStyle = 'rgba(15,25,35,0.22)';
+    bCtx.beginPath(); bCtx.arc(m.x, m.y, m.r, 0, Math.PI*2); bCtx.fill();
+    bCtx.fillStyle = 'rgba(235,245,255,0.5)';
+    bCtx.beginPath(); bCtx.arc(m.x - m.r*0.35, m.y - m.r*0.35, m.r*0.45, 0, Math.PI*2); bCtx.fill();
+  }
+}
+
+// ─── PHYSICS ──────────────────────────────────────────────────────────────────
+const R_TINY=7, R_SMALL=13, R_MEDIUM=20, R_LARGE=28;
+const WIND=0.022, GRAV=0.026, FRIC=0.88, ADHE=0.96, MERGE_D=0.85;
+function netForce(r) {
+  if (r<=R_TINY) return 0;
+  if (r<=R_SMALL) return -WIND*(1-((r-R_TINY)/(R_SMALL-R_TINY))*0.4);
+  if (r<=R_MEDIUM) return -WIND*(1-(r-R_SMALL)/(R_MEDIUM-R_SMALL))*0.3;
+  if (r<=R_LARGE) return GRAV*((r-R_MEDIUM)/(R_LARGE-R_MEDIUM))*0.6;
+  return GRAV*(0.6+((r-R_LARGE)/R_LARGE)*1.2);
+}
+function areaR(a) { return Math.sqrt(a/Math.PI); }
+
+// ─── GAME STATE ───────────────────────────────────────────────────────────────
+let drops=[], poops=[], microDrops=[], mergeAnims=[], splitAnims=[];
+let player=null, nextId=0, dragging=null;
+let lives=3, level=1, gameState='idle';
+let invTimer=0, spawnT=0, poopT=0, timeS=0;
+
+function lvlCfg(l) {
+  return {
+    enemies:    3+l*2,
+    speedMult:  1+l*0.15,
+    poopFreq:   Math.max(160, 420-l*40),
+    targetR:    34+l*8,
+    neutrals:   8+l*2,
+  };
+}
+
+function createDrop(x,y,r,type='neutral') {
+  return { id:nextId++, x, y, r, vx:(Math.random()-.5)*.4, vy:0,
+           // blob-shape harmonics: two low-frequency ripples, slowly animated
+           h1:0.03+Math.random()*0.035, h2:0.02+Math.random()*0.03,
+           p1:Math.random()*Math.PI*2, p2:Math.random()*Math.PI*2,
+           ws:0.4+Math.random()*0.6,
+           type, opacity:0, scale:0.3, speedMult:1, pulse:0 };
+}
+function randR() {
+  const v=Math.random();
+  if (v<.30) return 3+Math.random()*(R_TINY-3);
+  if (v<.60) return R_TINY+Math.random()*(R_SMALL-R_TINY);
+  if (v<.82) return R_SMALL+Math.random()*(R_MEDIUM-R_SMALL);
+  return R_MEDIUM+Math.random()*(R_LARGE-R_MEDIUM);
+}
+
+function makePoop(x, y, w, targetY) {
+  // irregular splat outline: 10 lobes of varying radius
+  const lobes=[];
+  for (let i=0;i<10;i++) lobes.push(0.7+Math.random()*0.5);
+  const sat=[];
+  const ns=4+Math.floor(Math.random()*4);
+  for (let i=0;i<ns;i++) {
+    const a=Math.random()*Math.PI*2, d=1.15+Math.random()*0.7;
+    sat.push({x:Math.cos(a)*w*d, y:Math.sin(a)*w*d*0.55, r:w*(0.04+Math.random()*0.08),
+              e:0.5+Math.random()*0.5, a:Math.random()*Math.PI});
+  }
+  const specks=[];
+  for (let i=0;i<6;i++) {
+    specks.push({x:(Math.random()-.5)*w*0.9, y:(Math.random()-.5)*w*0.4, r:w*(0.025+Math.random()*0.045)});
+  }
+  return {id:nextId++, x, y, w, vy:3+Math.random()*3, landed:false, opacity:0, scale:.2,
+          landTimer:0, angle:(Math.random()-.5)*.4, targetY, lobes, sat, specks};
+}
+
+function startLevel() {
+  const cfg=lvlCfg(level);
+  drops=[]; poops=[]; microDrops=[]; mergeAnims=[]; splitAnims=[]; dragging=null;
+  player=createDrop(W/2,H/2,R_TINY+2,'player');
+  player.opacity=1; player.scale=1; drops.push(player);
+  for (let i=0;i<cfg.neutrals;i++) {
+    const r=randR(), d=createDrop(r+Math.random()*(W-r*2),r+Math.random()*(H-r*2),r,'neutral');
+    d.opacity=1; d.scale=1; drops.push(d);
+  }
+  for (let i=0;i<cfg.enemies;i++) {
+    const r=R_MEDIUM+Math.random()*(R_LARGE-R_MEDIUM)+level*2;
+    let ex,ey,att=0;
+    do { ex=r+Math.random()*(W-r*2); ey=r+Math.random()*(H-r*2); att++; }
+    while(att<20 && Math.hypot(ex-W/2,ey-H/2)<210);
+    const e=createDrop(ex,ey,r,'enemy');
+    e.opacity=1; e.scale=1; e.speedMult=cfg.speedMult; drops.push(e);
+  }
+  invTimer=120; spawnT=0; poopT=0;
+  levelEl.textContent=`Level ${level}`;
+  updateHUD();
+}
+
+function updateHUD() {
+  livesEl.innerHTML='';
+  for (let i=0;i<3;i++) {
+    const d=document.createElement('div');
+    d.className='life-dot'+(i>=lives?' lost':'');
+    livesEl.appendChild(d);
+  }
+}
+
+// ─── DROP RENDERING ───────────────────────────────────────────────────────────
+// Each drop is drawn as a lens: contact shadow, then the refraction canvas
+// sampled around the drop, rotated 180° and clipped to a wobbly bottom-heavy
+// blob, then edge shading, rim, and specular highlights.
+function blobPath(ctx, d) {
+  const r=d.r;
+  // fast-sliding drops stretch vertically and thin out
+  const stretch=Math.max(0, Math.min(0.32, d.vy*0.09));
+  const ey=1+stretch, ex=1/Math.sqrt(ey);
+  ctx.beginPath();
+  if (r<5) { ctx.arc(0,0,r,0,Math.PI*2); return {ex:1,ey:1}; }
+  const N=16, pts=[];
+  for (let i=0;i<N;i++) {
+    const th=(i/N)*Math.PI*2;
+    const wob=1 + d.h1*Math.sin(2*th+d.p1+timeS*d.ws) + d.h2*Math.sin(3*th+d.p2-timeS*d.ws*0.7);
+    let px=Math.cos(th)*r*ex*wob;
+    let py=Math.sin(th)*r*ey*wob;
+    if (py>0) py*=1.07;           // gravity sag: bottom-heavy
+    pts.push([px,py]);
+  }
+  ctx.moveTo((pts[0][0]+pts[N-1][0])/2,(pts[0][1]+pts[N-1][1])/2);
+  for (let i=0;i<N;i++) {
+    const a=pts[i], b=pts[(i+1)%N];
+    ctx.quadraticCurveTo(a[0],a[1],(a[0]+b[0])/2,(a[1]+b[1])/2);
+  }
+  ctx.closePath();
+  return {ex,ey};
+}
+
+function drawDrop(ctx, drop) {
+  if (drop.opacity<=0) return;
+  const {x,y,r,type}=drop;
+  const isP=type==='player', isE=type==='enemy';
+  let alpha=drop.opacity;
+  if (isP && invTimer>0) alpha*=(Math.floor(invTimer/6)%2===0)?0.35:0.9;
+
+  // Contact shadow on the glass
+  ctx.save();
+  ctx.globalAlpha=alpha*0.8;
+  const sh=ctx.createRadialGradient(x+r*0.08,y+r*0.14,r*0.3,x+r*0.08,y+r*0.14,r*1.18);
+  sh.addColorStop(0,'rgba(8,14,20,0.15)');
+  sh.addColorStop(1,'rgba(8,14,20,0)');
+  ctx.fillStyle=sh;
+  ctx.beginPath(); ctx.arc(x+r*0.08,y+r*0.14,r*1.18,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  ctx.globalAlpha=alpha;
+  ctx.translate(x,y);
+  const scl=drop.scale*(1+0.10*drop.pulse);
+  ctx.scale(scl,scl);
+
+  // Player halo — the one non-photoreal touch, so Ruth can always find herself
+  if (isP) {
+    const hr=Math.max(r*2.1, 30);   // visible halo even while the drop is tiny
+    const pu=0.30+0.14*Math.sin(timeS*3.2);   // gentle breathing so she's easy to spot
+    const gl=ctx.createRadialGradient(0,0,r*0.7,0,0,hr);
+    gl.addColorStop(0,`rgba(255,170,205,${pu})`);
+    gl.addColorStop(0.55,`rgba(255,150,195,${pu*0.45})`);
+    gl.addColorStop(1,'rgba(255,130,185,0)');
+    ctx.fillStyle=gl; ctx.beginPath(); ctx.arc(0,0,hr,0,Math.PI*2); ctx.fill();
+  }
+  // Enemy menace: faint cold-red breath around the drop
+  if (isE) {
+    const au=ctx.createRadialGradient(0,0,r*0.85,0,0,r*1.5);
+    au.addColorStop(0,'rgba(200,20,30,0)');
+    au.addColorStop(0.6,'rgba(200,20,30,0.10)');
+    au.addColorStop(1,'rgba(200,20,30,0)');
+    ctx.fillStyle=au; ctx.beginPath(); ctx.arc(0,0,r*1.5,0,Math.PI*2); ctx.fill();
+  }
+
+  const {ey}=blobPath(ctx,drop);
+  ctx.save();
+  ctx.clip();
+
+  // Lens refraction: flipped, brightened view of the world behind the glass.
+  // Drawn slightly translucent so the blurred backdrop bleeds through — water,
+  // not marble.
+  const K=1.9, s=r*K;
+  let sx=(x-s)*DPR, sy=(y-s)*DPR, sw=2*s*DPR;
+  sx=Math.max(0,Math.min(refractCanvas.width - sw, sx));
+  sy=Math.max(0,Math.min(refractCanvas.height - sw, sy));
+  ctx.save();
+  ctx.rotate(Math.PI);
+  ctx.globalAlpha*=0.9;
+  const dr=r*1.5;
+  ctx.drawImage(refractCanvas, sx, sy, sw, sw, -dr, -dr*ey, dr*2, dr*2*ey);
+  ctx.restore();
+
+  // Edge shading: dark rim inside the lens
+  const eg=ctx.createRadialGradient(0,0,r*0.5,0,0,r*1.1);
+  eg.addColorStop(0,'rgba(10,18,28,0)');
+  eg.addColorStop(0.78,'rgba(10,18,28,0.04)');
+  eg.addColorStop(1,'rgba(10,18,28,0.34)');
+  ctx.fillStyle=eg; ctx.fillRect(-r*1.6,-r*1.6,r*3.2,r*3.2);
+
+  // Bright pool low in the drop (refracted sky collects at the bottom)
+  const bp=ctx.createRadialGradient(0,r*0.42,0,0,r*0.42,r*0.75);
+  bp.addColorStop(0,'rgba(255,255,255,0.13)');
+  bp.addColorStop(1,'rgba(255,255,255,0)');
+  ctx.fillStyle=bp; ctx.fillRect(-r,-r*0.2,r*2,r*1.6);
+
+  // Fresnel sheen across the top
+  const fs=ctx.createLinearGradient(0,-r,0,r*0.2);
+  fs.addColorStop(0,'rgba(255,255,255,0.10)');
+  fs.addColorStop(1,'rgba(255,255,255,0)');
+  ctx.fillStyle=fs; ctx.fillRect(-r*1.2,-r*1.2,r*2.4,r*1.5);
+
+  // Type tint inside the lens — subtle
+  if (isP) {
+    const tg=ctx.createRadialGradient(0,0,0,0,0,r);
+    tg.addColorStop(0,'rgba(255,150,195,0.09)');
+    tg.addColorStop(1,'rgba(255,120,175,0.03)');
+    ctx.fillStyle=tg; ctx.fillRect(-r,-r*1.4,r*2,r*2.8);
+  } else if (isE) {
+    // danger lives at the edge: red ring hugging the rim, natural centre
+    const tg=ctx.createRadialGradient(0,0,r*0.45,0,0,r*1.05);
+    tg.addColorStop(0,'rgba(200,15,30,0)');
+    tg.addColorStop(0.72,'rgba(200,15,30,0.07)');
+    tg.addColorStop(1,'rgba(190,10,25,0.42)');
+    ctx.fillStyle=tg; ctx.fillRect(-r*1.4,-r*1.4,r*2.8,r*2.8);
+  }
+  ctx.restore(); // unclip
+
+  // Rim line
+  blobPath(ctx,drop);
+  ctx.strokeStyle=isE?'rgba(90,5,15,0.6)':isP?'rgba(90,25,55,0.5)':'rgba(8,18,28,0.55)';
+  ctx.lineWidth=Math.max(0.7,r*0.05);
+  ctx.stroke();
+
+  // Specular highlights: main upper-left + faint counter-light lower-right
+  if (r>=4) {
+    ctx.save();
+    ctx.translate(-r*0.42,-r*0.48); ctx.rotate(-0.6);
+    const hs=ctx.createRadialGradient(0,0,0,0,0,r*0.34);
+    hs.addColorStop(0,'rgba(255,255,255,0.85)');
+    hs.addColorStop(0.5,'rgba(255,255,255,0.25)');
+    hs.addColorStop(1,'rgba(255,255,255,0)');
+    ctx.fillStyle=hs;
+    ctx.beginPath(); ctx.ellipse(0,0,r*0.30,r*0.16,0,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+    ctx.fillStyle='rgba(255,255,255,0.18)';
+    ctx.beginPath(); ctx.ellipse(r*0.35,r*0.5,r*0.14,r*0.07,0.5,0,Math.PI*2); ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawMicroDrop(ctx, m) {
+  ctx.save();
+  ctx.globalAlpha=m.opacity;
+  ctx.fillStyle='rgba(200,218,230,0.14)';
+  ctx.beginPath(); ctx.arc(m.x,m.y,m.r,0,Math.PI*2); ctx.fill();
+  ctx.strokeStyle='rgba(10,20,30,0.38)';
+  ctx.lineWidth=0.6;
+  ctx.stroke();
+  ctx.fillStyle='rgba(240,248,255,0.55)';
+  ctx.beginPath(); ctx.arc(m.x-m.r*0.35,m.y-m.r*0.4,m.r*0.35,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawPoop(ctx, p) {
+  if (p.opacity<=0) return;
+  ctx.save();
+  ctx.globalAlpha=p.opacity*.92;
+  ctx.translate(p.x,p.y); ctx.rotate(p.angle); ctx.scale(p.scale,p.scale);
+  const w=p.w;
+  // chalky white splat: irregular lobed outline, squashed flat
+  const N=p.lobes.length;
+  ctx.save(); ctx.scale(1,0.55);
+  ctx.fillStyle='rgba(229,225,214,0.9)';
+  ctx.beginPath();
+  const px=(i)=>Math.cos((i/N)*Math.PI*2)*w*p.lobes[i%N];
+  const py=(i)=>Math.sin((i/N)*Math.PI*2)*w*p.lobes[i%N];
+  ctx.moveTo((px(0)+px(N-1))/2,(py(0)+py(N-1))/2);
+  for (let i=0;i<N;i++) ctx.quadraticCurveTo(px(i),py(i),(px(i)+px((i+1)%N))/2,(py(i)+py((i+1)%N))/2);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  // satellite splashes
+  ctx.fillStyle='rgba(226,222,210,0.8)';
+  for (const s of p.sat) { ctx.beginPath(); ctx.ellipse(s.x,s.y,s.r,s.r*s.e,s.a,0,Math.PI*2); ctx.fill(); }
+  // brown smear centre
+  ctx.fillStyle='rgba(118,94,58,0.7)';
+  ctx.beginPath(); ctx.ellipse(-w*.06,w*.02,w*.34,w*.16,-0.15,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(96,74,44,0.55)';
+  ctx.beginPath(); ctx.ellipse(w*.14,-w*.05,w*.2,w*.11,0.3,0,Math.PI*2); ctx.fill();
+  // dark specks
+  ctx.fillStyle='rgba(58,44,28,0.8)';
+  for (const s of p.specks) { ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill(); }
+  // wet gloss
+  ctx.fillStyle='rgba(255,255,255,0.22)';
+  ctx.beginPath(); ctx.ellipse(-w*.18,-w*.16,w*.26,w*.08,-0.2,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+// ─── PHYSICS UPDATE ───────────────────────────────────────────────────────────
+function spawnTrail(d) {
+  if (microDrops.length>=160) return;
+  microDrops.push({
+    x:d.x+(Math.random()-.5)*d.r*1.1,
+    y:d.y-d.r*(0.7+Math.random()*0.3),
+    r:Math.max(0.8,Math.min(3,d.r*(0.05+Math.random()*0.08))),
+    opacity:0.9, decay:0.0012+Math.random()*0.0012 });
+}
+
+function stepDrop(d) {
+  d.opacity=Math.min(1,d.opacity+.04);
+  d.scale=Math.min(1,d.scale+.06);
+  d.pulse*=0.9;
+  if (d===dragging?.drop) {
+    // heavy drops lag behind the finger
+    const lag=Math.max(0.22,0.6-(d.r-10)*0.008);
+    const nx=d.x+(dragging.tx-d.x)*lag;
+    const ny=d.y+(dragging.ty-d.y)*lag;
+    d.vx=nx-d.x; d.vy=ny-d.y;
+    d.x=nx; d.y=ny;
+    if (Math.abs(d.vy)>1.4 && d.r>R_SMALL && Math.random()<0.35) spawnTrail(d);
+    return;
+  }
+  const f=netForce(d.r)*(d.type==='enemy'?d.speedMult:1);
+  if (d.r<=R_TINY) {
+    d.vx*=ADHE*.7; d.vy*=ADHE*.7;
+    d.vx+=(Math.random()-.5)*.008; d.vy+=(Math.random()-.5)*.008;
+  } else {
+    d.vy+=f; d.vx*=FRIC; d.vy*=FRIC;
+    d.vx+=(Math.random()-.5)*(d.r>R_SMALL&&d.r<R_LARGE?.025:.010);
+  }
+  // Enemies hunt the nearest smaller drop — but only ones they can "smell",
+  // and never a player who is still in respawn grace
+  if (d.type==='enemy' && gameState==='playing') {
+    const SNIFF=250;
+    let tgt=null, best=SNIFF;
+    for (const o of drops) {
+      if (o===d||o.type==='enemy') continue;
+      if (o.r>=d.r*0.9) continue;
+      if (o===player&&invTimer>0) continue;
+      const dist=Math.hypot(o.x-d.x,o.y-d.y);
+      if (dist<best) { best=dist; tgt=o; }
+    }
+    if (tgt) {
+      const a=0.0035*d.speedMult;
+      const ux=(tgt.x-d.x)/best, uy=(tgt.y-d.y)/best;
+      d.vx+=ux*a; d.vy+=uy*a;
+      const sp=Math.hypot(d.vx,d.vy), cap=0.75*d.speedMult;
+      if (sp>cap) { d.vx*=cap/sp; d.vy*=cap/sp; }
+    }
+  }
+  d.x+=d.vx; d.y+=d.vy;
+  if (Math.abs(d.vy)>1.2 && d.r>R_SMALL && Math.random()<0.3) spawnTrail(d);
+  if (d.x-d.r<0) { d.x=d.r; d.vx*=-.4; }
+  if (d.x+d.r>W) { d.x=W-d.r; d.vx*=-.4; }
+  // only the player is bound to the glass vertically — ambient drops may exit
+  if (d===player) {
+    if (d.y-d.r<0) { d.y=d.r; d.vy*=-.2; }
+    if (d.y+d.r>H) { d.y=H-d.r; d.vy*=-.2; }
+  }
+}
+
+// Surface tension: drops just shy of touching creep together
+function attraction() {
+  for (let i=0;i<drops.length;i++) {
+    for (let j=i+1;j<drops.length;j++) {
+      const a=drops[i], b=drops[j];
+      if (a.type==='enemy'&&b.type!=='enemy'&&b.r>=a.r*0.9) continue;
+      if (b.type==='enemy'&&a.type!=='enemy'&&a.r>=b.r*0.9) continue;
+      const dx=b.x-a.x, dy=b.y-a.y, dist=Math.hypot(dx,dy);
+      const reach=(a.r+b.r)*1.12;
+      if (dist>reach||dist<1) continue;
+      const pull=0.010*(1-dist/reach);
+      const ux=dx/dist, uy=dy/dist;
+      const small=a.r<b.r?a:b, big=a.r<b.r?b:a;
+      const dir=small===a?1:-1;
+      const ratio=Math.min(2.5,big.r/small.r);
+      small.vx+=ux*pull*dir*ratio;
+      small.vy+=uy*pull*dir*ratio;
+    }
+  }
+}
+
+// ─── GAME LOGIC ───────────────────────────────────────────────────────────────
+function checkEating() {
+  if (!player) return;
+  const kill=new Set();
+  for (const d of drops) {
+    if (d===player||kill.has(d.id)) continue;
+    const dist=Math.hypot(player.x-d.x,player.y-d.y);
+    if (dist>(player.r+d.r)*MERGE_D) continue;
+    if (d.type==='enemy' && d.r>player.r*.9) {
+      if (invTimer<=0) loseLife(); return;
+    } else if (d.type==='neutral' || d.r<=player.r*1.05) {
+      player.r=areaR(Math.PI*player.r*player.r+Math.PI*d.r*d.r);
+      player.pulse=1;
+      mergeAnims.push({x:player.x,y:player.y,r:player.r,t:0,duration:30});
+      kill.add(d.id);
+    }
+  }
+  drops=drops.filter(d=>!kill.has(d.id));
+  // sip up micro-droplet trails
+  const before=microDrops.length;
+  microDrops=microDrops.filter(m=>{
+    if (Math.hypot(player.x-m.x,player.y-m.y)>player.r) return true;
+    player.r=areaR(Math.PI*player.r*player.r+Math.PI*m.r*m.r*2.5);
+    return false;
+  });
+  if (microDrops.length<before) player.pulse=Math.max(player.pulse,0.3);
+}
+
+function checkNeutralMerges() {
+  const kill=new Set();
+  for (const a of drops) {
+    if (kill.has(a.id)||a===player) continue;
+    for (const b of drops) {
+      if (b===a||b===player||kill.has(b.id)||kill.has(a.id)) continue;
+      if (Math.hypot(a.x-b.x,a.y-b.y)>(a.r+b.r)*MERGE_D) continue;
+      const big=a.r>=b.r?a:b, small=a.r>=b.r?b:a;
+      if (big.type==='enemy'&&small.type==='enemy') continue;
+      if (small.type==='enemy'&&big.r<small.r*1.1) continue;
+      if (big.type!=='enemy'&&small.type==='enemy') continue;
+      if (big.type==='enemy'&&big.r<small.r*0.8) continue;
+      if (big.type==='enemy'&&big.r>lvlCfg(level).targetR*0.85) continue; // enemies can't snowball forever
+      big.r=areaR(Math.PI*big.r*big.r+Math.PI*small.r*small.r);
+      big.pulse=0.6;
+      kill.add(small.id);
+    }
+  }
+  drops=drops.filter(d=>!kill.has(d.id));
+}
+
+function checkPoop() {
+  if (!player||invTimer>0) return;
+  for (const p of poops) {
+    if (!p.landed) continue;
+    const dx=(player.x-p.x)/(p.w+player.r);
+    const dy=(player.y-p.y)/(p.w*.55+player.r);
+    if (dx*dx+dy*dy>1) continue;
+    splitAnims.push({x:player.x,y:player.y,r:player.r,t:0,duration:35});
+    const oldR=player.r;
+    player.r=Math.max(R_TINY+1,oldR*.62);
+    const fragR=areaR(Math.PI*oldR*oldR-Math.PI*player.r*player.r);
+    if (fragR>3) {
+      for (let i=0;i<2;i++) {
+        const a=Math.random()*Math.PI*2;
+        const f=createDrop(player.x+Math.cos(a)*(oldR+fragR),player.y+Math.sin(a)*(oldR+fragR),fragR*.7,'neutral');
+        f.opacity=1; f.scale=1; f.vx=Math.cos(a)*1.5; f.vy=Math.sin(a)*1.5; drops.push(f);
+      }
+    }
+    poops=poops.filter(pp=>pp!==p);
+    invTimer=80; return;
+  }
+}
+
+function loseLife() {
+  lives--;
+  updateHUD();
+  if (lives<=0) {
+    gameState='gameover';
+    showOverlay('Game Over 😢','The rain washed you away...','Try Again');
+  } else {
+    // respawn where the enemies aren't: pick the best of several candidates
+    let bx=W/2, by=H/2, bestScore=-1;
+    for (let i=0;i<12;i++) {
+      const cx=W*0.12+Math.random()*W*0.76, cy=H*0.12+Math.random()*H*0.76;
+      let nearest=1e9;
+      for (const e of drops) {
+        if (e.type!=='enemy') continue;
+        nearest=Math.min(nearest,Math.hypot(e.x-cx,e.y-cy));
+      }
+      if (nearest>bestScore) { bestScore=nearest; bx=cx; by=cy; }
+    }
+    player.r=R_TINY+2; player.x=bx; player.y=by; player.vx=0; player.vy=0;
+    invTimer=180;
+  }
+}
+
+function checkWin() {
+  if (!player||gameState!=='playing') return;
+  if (player.r>=lvlCfg(level).targetR) {
+    gameState='sliding';   // the fattened drop breaks loose and streaks away
+    dragging=null;
+    player.vx=0;
+  }
+}
+
+function showOverlay(title,msg,btn) {
+  overlayTitle.textContent=title;
+  overlayMsg.innerHTML=msg.replace(/\n/g,'<br>');
+  overlayBtn.textContent=btn;
+  overlay.classList.remove('hidden');
+}
+
+overlayBtn.addEventListener('click',()=>{
+  overlay.classList.add('hidden');
+  if (gameState==='gameover') { lives=3; level=1; }
+  gameState='playing';
+  startLevel();
+});
+
+// ─── INPUT ────────────────────────────────────────────────────────────────────
+let ptrTrail=[];
+function getPos(e) { return e.touches?{x:e.touches[0].clientX,y:e.touches[0].clientY}:{x:e.clientX,y:e.clientY}; }
+dropCanvas.addEventListener('pointerdown',e=>{
+  e.preventDefault();
+  if (gameState!=='playing'||!player) return;
+  const {x,y}=getPos(e);
+  if (Math.hypot(player.x-x,player.y-y)<player.r*1.6+14) {
+    dragging={drop:player,offX:player.x-x,offY:player.y-y,tx:player.x,ty:player.y};
+    ptrTrail=[{x:player.x,y:player.y,t:performance.now()}];
+  }
+});
+dropCanvas.addEventListener('pointermove',e=>{
+  e.preventDefault();
+  if (!dragging||!player) return;
+  const {x,y}=getPos(e);
+  dragging.tx=Math.max(player.r,Math.min(W-player.r,x+dragging.offX));
+  dragging.ty=Math.max(player.r,Math.min(H-player.r,y+dragging.offY));
+  ptrTrail.push({x:dragging.tx,y:dragging.ty,t:performance.now()});
+  if (ptrTrail.length>5) ptrTrail.shift();
+});
+function release() {
+  if (dragging&&player&&ptrTrail.length>=2) {
+    // flick: inherit finger velocity
+    const a=ptrTrail[0], b=ptrTrail[ptrTrail.length-1];
+    const dt=Math.max(16,(b.t-a.t))/16.7;
+    let fx=(b.x-a.x)/dt, fy=(b.y-a.y)/dt;
+    const sp=Math.hypot(fx,fy), cap=7;
+    if (sp>cap) { fx*=cap/sp; fy*=cap/sp; }
+    player.vx=fx; player.vy=fy;
+  }
+  dragging=null; ptrTrail=[];
+}
+dropCanvas.addEventListener('pointerup',release);
+dropCanvas.addEventListener('pointercancel',release);
+
+// ─── MAIN LOOP ────────────────────────────────────────────────────────────────
+function frame() {
+  timeS=performance.now()*0.001;
+  dCtx.clearRect(0,0,W,H);
+
+  if (gameState==='playing'||gameState==='sliding') {
+    if (invTimer>0) invTimer--;
+
+    if (gameState==='sliding'&&player) {
+      player.vy+=0.45; player.y+=player.vy;
+      player.vx*=0.9; player.x+=player.vx;
+      if (Math.random()<0.9) spawnTrail(player);
+      if (player.y-player.r>H+20) {
+        level++;
+        gameState='levelup';
+        showOverlay(`Level ${level-1} Complete! 🎉`,`Your drop slid away down the glass!\nGet ready for level ${level}...`,`Level ${level} →`);
+      }
+    }
+
+    for (const d of drops) { if (gameState==='sliding'&&d===player) continue; stepDrop(d); }
+    if (gameState==='playing') attraction();
+
+    for (const m of microDrops) m.opacity-=m.decay;
+    microDrops=microDrops.filter(m=>m.opacity>0.02);
+
+    for (const p of poops) {
+      if (!p.landed) {
+        p.y+=p.vy; p.vy*=.98;
+        p.opacity=Math.min(1,p.opacity+.08);
+        p.scale=Math.min(1,p.scale+.10);
+        if (p.y>=p.targetY) { p.y=p.targetY; p.landed=true; }
+      } else {
+        p.landTimer=(p.landTimer||0)+1;
+        if (p.landTimer>180) p.opacity-=.008;
+      }
+    }
+    poops=poops.filter(p=>p.opacity>.01);
+
+    if (gameState==='playing') {
+      spawnT++;
+      if (spawnT>100 && drops.filter(d=>d.type==='neutral').length<20) {
+        spawnT=0;
+        const r=randR(), nd=createDrop(r+Math.random()*(W-r*2),-r,r,'neutral');
+        nd.vy=1.5+Math.random()*2;   // streaks in from the top of the glass
+        drops.push(nd);
+      }
+      poopT++;
+      if (poopT>lvlCfg(level).poopFreq) {
+        poopT=0;
+        const pw=22+Math.random()*28;
+        const targetY=H*0.1+Math.random()*H*0.8;
+        const startY=Math.max(-pw,targetY-80-Math.random()*100);
+        poops.push(makePoop(pw+Math.random()*(W-pw*2),startY,pw,targetY));
+      }
+
+      drops=drops.filter(d=>d===player||(d.y+d.r>-20&&d.y-d.r<H+10));
+      checkEating();
+      checkNeutralMerges();
+      checkPoop();
+      checkWin();
+    }
+
+    if (player) {
+      const cfg=lvlCfg(level);
+      const t=Math.max(0,Math.min(1,(player.r-(R_TINY+2))/(cfg.targetR-(R_TINY+2))));
+      progressBar.style.width=(t*100)+'%';
+    }
+
+    mergeAnims=mergeAnims.filter(a=>{a.t++;return a.t<a.duration;});
+    splitAnims=splitAnims.filter(a=>{a.t++;return a.t<a.duration;});
+  }
+
+  // Draw
+  for (const m of microDrops) drawMicroDrop(dCtx,m);
+  for (const a of mergeAnims) {
+    const p=a.t/a.duration;
+    dCtx.save(); dCtx.strokeStyle=`rgba(255,255,255,${(1-p)*.30})`; dCtx.lineWidth=1.5*(1-p);
+    dCtx.beginPath(); dCtx.arc(a.x,a.y,a.r*(1+p*1.5),0,Math.PI*2); dCtx.stroke(); dCtx.restore();
+  }
+  for (const a of splitAnims) {
+    const p=a.t/a.duration;
+    dCtx.save(); dCtx.strokeStyle=`rgba(230,220,190,${(1-p)*.5})`; dCtx.lineWidth=3*(1-p);
+    dCtx.beginPath(); dCtx.arc(a.x,a.y,a.r*(1+p*2),0,Math.PI*2); dCtx.stroke(); dCtx.restore();
+  }
+  for (const p of poops) drawPoop(dCtx,p);
+  const sorted=[...drops].sort((a,b)=>a===player?1:b===player?-1:a.r-b.r);
+  for (const d of sorted) drawDrop(dCtx,d);
+
+  requestAnimationFrame(frame);
+}
+
+window.addEventListener('resize',resize);
+resize();
+frame();
+// debug/testing hook
+window.__rw=()=>({state:gameState,lives,level,
+  player:player?{x:Math.round(player.x),y:Math.round(player.y),r:+player.r.toFixed(1)}:null,
+  drops:drops.length,micro:microDrops.length,poops:poops.length});
+
+// offline support on the deployed site only (never during local dev)
+if ('serviceWorker' in navigator && location.protocol==='https:') {
+  navigator.serviceWorker.register('./sw.js').catch(()=>{});
+}
+</script>
+</body>
+</html>
