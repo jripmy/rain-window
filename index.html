@@ -925,6 +925,20 @@ function sparkle(ctx, x, y, s, col) {
 
 // ─── PHYSICS ──────────────────────────────────────────────────────────────────
 const R_TINY=7, R_SMALL=13, R_MEDIUM=20, R_LARGE=28;
+// ─── DIFFICULTY KNOBS ─────────────────────────────────────────────────────────
+// Tuned with a fast-forward bot so a good player needs about a minute on level 1,
+// more later, and meets the wiper several times per level.
+const BAL = {
+  grow:        0.25,   // share of a swallowed drop's water that sticks to Ruth's drop
+  foodMin:     4,      // keep at least this many clear drops smaller than her...
+  foodEvery:   75,     // ...adding one every this many frames when short
+  refillEvery: 40,     // frames between new drops while the glass refills after a wipe
+  hunterSniff: 280,    // how far away a hunter notices a smaller drop (px)
+  hunterAccel: 0.0045, // hunter acceleration toward its prey (× level speed)
+  hunterTop:   0.9,    // hunter top speed, px per frame (× level speed)
+  firstWiper:  [9, 13],   // seconds into a level before the first wipe
+  wiperGap:    [16, 22],  // seconds between wipes on level 1 (a little less each level)
+};
 const WIND=0.022, GRAV=0.026, FRIC=0.88, ADHE=0.96, MERGE_D=0.85;
 function netForce(r) {
   if (r<=R_TINY) return 0;
@@ -941,12 +955,15 @@ let player=null, nextId=0, dragging=null;
 let lives=3, level=1, gameState='idle';
 let invTimer=0, spawnT=0, poopT=0, timeS=0;
 
+// Hunters and poop are tuned for an iPad; a small phone screen gets proportionally
+// fewer so they don't crowd the glass. 1 on iPad-sized screens, 0.55 at the smallest.
+function screenScale() { return Math.min(1, Math.max(0.55, (W*H)/700000)); }
 function lvlCfg(l) {
   return {
-    enemies:    3+l*2,
+    enemies:    Math.max(3, Math.round((3+l*2)*screenScale())),
     speedMult:  1+l*0.15,
-    poopFreq:   Math.max(160, 420-l*40),
-    targetR:    34+l*8,
+    poopFreq:   Math.max(160, 420-l*40)/screenScale(),
+    targetR:    36+l*6,
     neutrals:   8+l*2,
   };
 }
@@ -1389,7 +1406,7 @@ function stepDrop(d) {
       if (sp>cap) { d.vx*=cap/sp; d.vy*=cap/sp; }
     }
   } else if (d.type==='enemy' && gameState==='playing') {
-    const SNIFF=250;
+    const SNIFF=BAL.hunterSniff;
     let tgt=null, best=SNIFF;
     for (const o of drops) {
       if (o===d||o.type==='enemy') continue;
@@ -1399,10 +1416,10 @@ function stepDrop(d) {
       if (dist<best) { best=dist; tgt=o; }
     }
     if (tgt) {
-      const a=0.0035*d.speedMult;
+      const a=BAL.hunterAccel*d.speedMult;
       const ux=(tgt.x-d.x)/best, uy=(tgt.y-d.y)/best;
       d.vx+=ux*a; d.vy+=uy*a;
-      const sp=Math.hypot(d.vx,d.vy), cap=0.75*d.speedMult;
+      const sp=Math.hypot(d.vx,d.vy), cap=BAL.hunterTop*d.speedMult;
       if (sp>cap) { d.vx*=cap/sp; d.vy*=cap/sp; }
     }
   }
@@ -1459,7 +1476,8 @@ function checkEating() {
     } else if (d.type==='enemy' && d.r>player.r*.9) {
       if (invTimer<=0) loseLife(); return;
     } else if (d.type==='neutral' || d.r<=player.r*1.05) {
-      player.r=areaR(Math.PI*player.r*player.r+Math.PI*d.r*d.r);
+      const bite=Math.min(d.r, player.r);   // no jackpots: a drop bigger than her counts as her size
+      player.r=areaR(Math.PI*player.r*player.r+Math.PI*bite*bite*BAL.grow);
       player.pulse=1;
       mergeAnims.push({x:player.x,y:player.y,r:player.r,t:0,duration:30});
       kill.add(d.id);
@@ -1476,7 +1494,7 @@ function checkEating() {
   const before=microDrops.length;
   microDrops=microDrops.filter(m=>{
     if (Math.hypot(player.x-m.x,player.y-m.y)>player.r) return true;
-    player.r=areaR(Math.PI*player.r*player.r+Math.PI*m.r*m.r*2.5);
+    player.r=areaR(Math.PI*player.r*player.r+Math.PI*m.r*m.r*2.5*BAL.grow);
     return false;
   });
   if (microDrops.length<before) player.pulse=Math.max(player.pulse,0.3);
@@ -1684,7 +1702,8 @@ function isSafe(g,d) {
   return dist+d.r*0.45<=g.rin || dist-d.r*0.45>=g.L;
 }
 function scheduleWiper(first) {
-  wiper.next = first ? 60*(16+Math.random()*5) : 60*(26-Math.min(level,6)*1.5+Math.random()*7);
+  const [a,b] = first ? BAL.firstWiper : BAL.wiperGap;
+  wiper.next = 60*((a+Math.random()*(b-a)) - (first ? 0 : Math.min(level-1,5)*1.2));
 }
 const ease=u=>u<0.5?2*u*u:1-Math.pow(-2*u+2,2)/2;
 
@@ -1884,16 +1903,16 @@ function frame() {
       // never leave her without food: if fewer than 5 clear drops are smaller than her,
       // fresh little ones bead up on the glass quickly, away from her and the hunters
       const nSmall=player?drops.filter(d=>d.type==='neutral'&&d.r<player.r*0.9).length:9;
-      if (player && nSmall<5 && spawnT>25) {
+      if (player && nSmall<BAL.foodMin && spawnT>BAL.foodEvery) {
         spawnT=0;
-        const r=3+Math.random()*Math.max(1,Math.min(player.r*0.8,R_SMALL)-3);
+        const r=3+Math.random()*Math.max(1,Math.min(player.r*0.6,22)-3);   // food grows with her, or late levels starve
         let x=0,y=0;
         for (let k=0;k<10;k++) {
           x=r+Math.random()*(W-r*2); y=H*0.12+Math.random()*H*0.76;
           if (drops.every(d=>(d!==player&&d.type!=='enemy')||Math.hypot(d.x-x,d.y-y)>d.r+70)) break;
         }
         drops.push(createDrop(x,y,r,'neutral'));
-      } else if (spawnT>(wiper.refill>0?20:100) && drops.filter(d=>d.type==='neutral').length<20) {
+      } else if (spawnT>(wiper.refill>0?BAL.refillEvery:100) && drops.filter(d=>d.type==='neutral').length<20) {
         spawnT=0;
         const r=randR(), nd=createDrop(r+Math.random()*(W-r*2),-r,r,'neutral');
         nd.vy=1.5+Math.random()*2;   // streaks in from the top of the glass
