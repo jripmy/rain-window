@@ -3,13 +3,13 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
-<title>Rain Window</title>
+<title>Rain Window Duet</title>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="Rain Window">
+<meta name="apple-mobile-web-app-title" content="Rain Window Duet">
 <meta name="theme-color" content="#2a3540">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -26,9 +26,13 @@
     position: relative; width: 100%; height: 100%;
     overflow: hidden;
   }
-  #bg-canvas, #drop-canvas {
+  #bg-canvas, #light-canvas, #fog-canvas, #drop-canvas {
     position: absolute; inset: 0; width: 100%; height: 100%;
   }
+  /* condensation on the glass; drops wipe clear streaks through it */
+  #fog-canvas { z-index: 1; pointer-events: none; opacity: 0.66; }
+  /* moving lights glow through the fog, so they sit just above it */
+  #light-canvas { z-index: 2; pointer-events: none; }
   #drop-canvas { z-index: 3; touch-action: none; }
   #hud {
     position: absolute; top: 0; left: 0; right: 0;
@@ -90,20 +94,44 @@
     box-shadow: 0 4px 18px rgba(232,96,138,0.45);
     pointer-events: all;
   }
+  #hud-right { display: flex; align-items: center; gap: 12px; }
+  #sound-btn {
+    pointer-events: auto; width: 40px; height: 40px; border-radius: 50%;
+    border: none; background: rgba(255,255,255,0.12); color: #fff;
+    font-size: 18px; cursor: pointer; -webkit-tap-highlight-color: transparent;
+  }
+  #banner {
+    position: absolute; left: 50%; top: calc(66px + env(safe-area-inset-top, 0px));
+    transform: translateX(-50%) scale(0.92);
+    z-index: 12; pointer-events: none; padding: 10px 22px; border-radius: 26px;
+    background: rgba(20,30,40,0.6); color: #fff;
+    font-size: clamp(16px, 3vw, 23px); letter-spacing: 0.02em; white-space: nowrap;
+    text-shadow: 0 1px 4px rgba(0,0,0,0.45);
+    opacity: 0; transition: opacity 0.25s, transform 0.25s;
+  }
+  #banner.show { opacity: 1; transform: translateX(-50%) scale(1); }
+  #banner.rainbow { background: linear-gradient(90deg, rgba(235,70,110,.85), rgba(240,160,40,.85), rgba(60,170,100,.85), rgba(50,120,230,.85), rgba(150,70,220,.85)); }
+  #banner.warn { background: rgba(190,105,15,0.85); }
 </style>
 </head>
 <body>
 <div id="scene">
   <canvas id="bg-canvas"></canvas>
+  <canvas id="fog-canvas"></canvas>
+  <canvas id="light-canvas"></canvas>
   <canvas id="drop-canvas"></canvas>
   <div id="hud">
     <div id="lives-display"></div>
-    <div id="level-display">Level 1</div>
+    <div id="hud-right">
+      <div id="level-display">Level 1</div>
+      <button id="sound-btn" aria-label="Sound on or off">🔊</button>
+    </div>
   </div>
   <div id="progress-bar-wrap"><div id="progress-bar"></div></div>
+  <div id="banner"></div>
   <div id="overlay">
-    <h1 id="overlay-title">Rain Window</h1>
-    <p id="overlay-msg">Drag your glowing raindrop to swallow smaller drops.<br>Dodge the red-tinged hunters and the bird poop!<br>Grow heavy enough to slide away.</p>
+    <h1 id="overlay-title">Rain Window Duet</h1>
+    <p id="overlay-msg">Drag your pink raindrop to swallow the clear drops, big or small.<br>Dodge the red hunters and the bird poop!<br>Grab a rainbow drop to chase the hunters.<br>When the wiper comes, hide in a glowing corner!<br>Grow heavy enough to slide away.</p>
     <button id="overlay-btn">Play 🌧️</button>
   </div>
 </div>
@@ -121,52 +149,77 @@ const livesEl      = document.getElementById('lives-display');
 const levelEl      = document.getElementById('level-display');
 const progressBar  = document.getElementById('progress-bar');
 
+const lightCanvas = document.getElementById('light-canvas');
+const fogCanvas   = document.getElementById('fog-canvas');
+const lCtx = lightCanvas.getContext('2d');
+const fCtx = fogCanvas.getContext('2d');
+const TAU = Math.PI * 2;
+
 let W, H, DPR = Math.min(window.devicePixelRatio || 1, 2);
-// Offscreen: the sharp scene, and a slightly-blurred brightened copy that drops refract
+// Offscreen: the sharp scene (only while building), a lightly-blurred brightened
+// copy that drops refract (1x res: it is always shown shrunk), and the "fully
+// fogged" glass that condensation slowly returns to.
 const sceneCanvas   = document.createElement('canvas');
 const refractCanvas = document.createElement('canvas');
+const fogSrc        = document.createElement('canvas');
+const RS = 1;
+// fog is soft by nature; 1.5x keeps beads crisp enough while saving iPad fill-rate
+let FS = Math.min(DPR, 1.5);
 
 function resize() {
   W = window.innerWidth; H = window.innerHeight;
-  for (const c of [bgCanvas, dropCanvas, sceneCanvas, refractCanvas]) {
+  for (const c of [bgCanvas, dropCanvas, sceneCanvas]) {
     c.width = W * DPR; c.height = H * DPR;
   }
-  bgCanvas.style.width = dropCanvas.style.width = W + 'px';
-  bgCanvas.style.height = dropCanvas.style.height = H + 'px';
+  for (const c of [fogCanvas, fogSrc]) {
+    c.width = Math.round(W * FS); c.height = Math.round(H * FS);
+  }
+  refractCanvas.width = W * RS; refractCanvas.height = H * RS;
+  lightCanvas.width = W; lightCanvas.height = H;
+  for (const c of [bgCanvas, lightCanvas, fogCanvas, dropCanvas]) {
+    c.style.width = W + 'px'; c.style.height = H + 'px';
+  }
   dCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
   buildBackground();
 }
 
 // ─── SCENE ────────────────────────────────────────────────────────────────────
-// A dusk drive in the rain: grey sky, dark treeline, wet road, the car ahead
-// with glowing taillights. Painted sharp once, blurred for the backdrop, and
-// sampled (flipped + brightened) inside every drop for lens refraction.
+// Each level drives somewhere new: a rainy road at dusk, a night drive, a
+// tunnel, a car wash, and a rainbow sky, then round again. Each place is
+// painted sharp once, blurred for the backdrop, and sampled (flipped +
+// brightened) inside every drop for lens refraction.
+const PLACES = [
+  { name:'Rainy road',   stop:'the rainy road', emoji:'🌧️', paint:paintDusk,
+    fog:'#7f8c96', haze:'rgba(200,212,222,0.20)', tint:['rgba(160,180,200,0.08)','rgba(60,80,100,0.12)'],
+    rain:0.28, lamps:0.007, oncoming:0.0022, brake:true, rainVol:0.17 },
+  { name:'Night drive',  stop:'a night drive',  emoji:'🌙', paint:paintNight,
+    fog:'#2e3644', haze:'rgba(110,122,145,0.14)', tint:['rgba(30,40,70,0.10)','rgba(6,10,20,0.20)'],
+    rain:0.28, lamps:0.016, oncoming:0.005, brake:true, rainVol:0.17 },
+  { name:'The tunnel',   stop:'the tunnel',     emoji:'🚗', paint:paintTunnel,
+    fog:'#55473a', haze:'rgba(215,165,105,0.14)', tint:['rgba(255,150,60,0.06)','rgba(40,25,10,0.16)'],
+    rain:0.015, lamps:0, oncoming:0, brake:true, tunnel:true, rainVol:0.035 },
+  { name:'The car wash', stop:'the car wash',   emoji:'🫧', paint:paintCarWash,
+    fog:'#7d8f9c', haze:'rgba(225,238,250,0.26)', tint:['rgba(120,160,220,0.06)','rgba(30,40,60,0.12)'],
+    rain:0.5, lamps:0, oncoming:0, brake:false, carwash:true, rainVol:0.32 },
+  { name:'Rainbow sky',  stop:'a rainbow sky',  emoji:'🌈', paint:paintRainbowSky,
+    fog:'#9a8a7e', haze:'rgba(255,226,190,0.18)', tint:['rgba(255,200,140,0.06)','rgba(80,60,40,0.10)'],
+    rain:0.2, lamps:0, oncoming:0.0015, brake:true, rainVol:0.12 },
+];
+function place() { return PLACES[(Math.max(1, level) - 1) % PLACES.length]; }
+let paintedPlace = null;
+
 function paintScene(ctx) {
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-  const hz = H * 0.58;
+  seed = 20250 + (level - 1) % PLACES.length * 977;
+  place().paint(ctx);
+}
 
-  const sg = ctx.createLinearGradient(0, 0, 0, hz);
-  sg.addColorStop(0, '#5c6d80');
-  sg.addColorStop(0.55, '#8496a6');
-  sg.addColorStop(1, '#b9bfb9');
-  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, hz + 2);
+// a little seeded random, so a place looks the same every time it's painted
+let seed = 1;
+function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }
 
-  // Warm break in the clouds near the horizon
-  const hg = ctx.createRadialGradient(W*0.46, hz*0.96, 0, W*0.46, hz*0.96, W*0.42);
-  hg.addColorStop(0, 'rgba(236,208,166,0.5)');
-  hg.addColorStop(1, 'rgba(236,208,166,0)');
-  ctx.fillStyle = hg; ctx.fillRect(0, 0, W, hz + 2);
-
-  // Heavy cloud masses — strong tonal variation so drop lenses have something
-  // to refract even high in the sky
-  const clouds = [
-    [0.12,0.10,0.30,'42,54,68',0.65],[0.5,0.05,0.36,'38,48,62',0.7],
-    [0.85,0.12,0.28,'46,58,72',0.6],[0.3,0.22,0.22,'56,68,82',0.55],
-    [0.7,0.25,0.24,'50,62,76',0.55],[0.22,0.16,0.14,'214,224,232',0.5],
-    [0.6,0.14,0.16,'222,230,236',0.45],[0.92,0.28,0.13,'210,222,230',0.4],
-    [0.42,0.33,0.18,'200,214,224',0.4],[0.05,0.3,0.15,'48,60,74',0.5]
-  ];
-  for (const c of clouds) {
+function cloudMasses(ctx, list) {
+  for (const c of list) {
     const cg = ctx.createRadialGradient(W*c[0], H*c[1], 0, W*c[0], H*c[1], W*c[2]);
     cg.addColorStop(0, `rgba(${c[3]},${c[4]})`);
     cg.addColorStop(1, `rgba(${c[3]},0)`);
@@ -174,64 +227,21 @@ function paintScene(ctx) {
     ctx.save(); ctx.translate(W*c[0], H*c[1]); ctx.scale(1, 0.45); ctx.translate(-W*c[0], -H*c[1]);
     ctx.beginPath(); ctx.arc(W*c[0], H*c[1], W*c[2], 0, Math.PI*2); ctx.fill(); ctx.restore();
   }
-
-  // Wet road
-  const gg = ctx.createLinearGradient(0, hz, 0, H);
-  gg.addColorStop(0, '#6e746e');
-  gg.addColorStop(0.3, '#4d5452');
-  gg.addColorStop(1, '#2c3336');
-  ctx.fillStyle = gg; ctx.fillRect(0, hz, W, H - hz);
-
-  // Treeline along the horizon + dark verge masses in the lower corners
-  ctx.fillStyle = 'rgba(52,66,52,0.9)';
+}
+function treeline(ctx, hz, col, verge) {
+  ctx.fillStyle = col;
   for (const t of [[0.06,34],[0.16,46],[0.27,30],[0.7,38],[0.8,52],[0.9,40],[0.98,30]]) {
     const tx = W*t[0], tr = t[1];
     ctx.beginPath(); ctx.arc(tx, hz - tr*0.5, tr, 0, Math.PI*2); ctx.fill();
     ctx.beginPath(); ctx.arc(tx - tr*0.6, hz - tr*0.2, tr*0.7, 0, Math.PI*2); ctx.fill();
     ctx.beginPath(); ctx.arc(tx + tr*0.6, hz - tr*0.2, tr*0.7, 0, Math.PI*2); ctx.fill();
   }
-  ctx.fillStyle = 'rgba(30,40,32,0.95)';
+  ctx.fillStyle = verge;
   ctx.beginPath(); ctx.ellipse(W*0.02, H*1.02, W*0.3, H*0.3, 0.3, 0, Math.PI*2); ctx.fill();
   ctx.beginPath(); ctx.ellipse(W*0.99, H*1.05, W*0.34, H*0.34, -0.3, 0, Math.PI*2); ctx.fill();
-
-  // The car ahead — dark silhouette with glowing taillights
-  const cx = W*0.5, cw = Math.min(W*0.34, 300), cy = hz - cw*0.02;
-  ctx.fillStyle = 'rgba(28,32,40,0.92)';
-  ctx.beginPath();
-  ctx.moveTo(cx - cw/2, cy + cw*0.30);
-  ctx.lineTo(cx - cw/2, cy + cw*0.02);
-  ctx.quadraticCurveTo(cx - cw/2, cy - cw*0.10, cx - cw*0.36, cy - cw*0.13);
-  ctx.quadraticCurveTo(cx - cw*0.30, cy - cw*0.30, cx - cw*0.16, cy - cw*0.33);
-  ctx.lineTo(cx + cw*0.16, cy - cw*0.33);
-  ctx.quadraticCurveTo(cx + cw*0.30, cy - cw*0.30, cx + cw*0.36, cy - cw*0.13);
-  ctx.quadraticCurveTo(cx + cw/2, cy - cw*0.10, cx + cw/2, cy + cw*0.02);
-  ctx.lineTo(cx + cw/2, cy + cw*0.30);
-  ctx.closePath(); ctx.fill();
-
-  // Taillights + their glow and road reflections
-  for (const s of [-1, 1]) {
-    const lx = cx + s*cw*0.36, ly = cy - cw*0.02;
-    const glow = ctx.createRadialGradient(lx, ly, 0, lx, ly, cw*0.22);
-    glow.addColorStop(0, 'rgba(255,60,40,0.95)');
-    glow.addColorStop(0.25, 'rgba(255,40,30,0.55)');
-    glow.addColorStop(1, 'rgba(255,30,20,0)');
-    ctx.fillStyle = glow;
-    ctx.beginPath(); ctx.arc(lx, ly, cw*0.22, 0, Math.PI*2); ctx.fill();
-    ctx.fillStyle = '#ff5040';
-    ctx.beginPath(); ctx.ellipse(lx, ly, cw*0.075, cw*0.05, 0, 0, Math.PI*2); ctx.fill();
-    // wet-road streak
-    const rl = ctx.createLinearGradient(0, cy + cw*0.1, 0, cy + cw*0.9);
-    rl.addColorStop(0, 'rgba(255,60,40,0.4)');
-    rl.addColorStop(1, 'rgba(255,60,40,0)');
-    ctx.fillStyle = rl;
-    ctx.beginPath(); ctx.ellipse(lx, cy + cw*0.5, cw*0.05, cw*0.42, 0, 0, Math.PI*2); ctx.fill();
-  }
-
-  // Street lights: warm sodium bokeh + a few cool ones
-  const lights = [[0.08,0.34,16,'255,190,120',0.9],[0.2,0.4,10,'255,200,140',0.7],
-    [0.86,0.36,14,'255,185,110',0.85],[0.94,0.44,9,'220,230,255',0.6],
-    [0.3,0.3,7,'220,235,255',0.5],[0.65,0.33,8,'255,195,130',0.55]];
-  for (const l of lights) {
+}
+function staticLights(ctx, list) {
+  for (const l of list) {
     const lx = W*l[0], ly = H*l[1], lr = l[2];
     const g = ctx.createRadialGradient(lx, ly, 0, lx, ly, lr*3.2);
     g.addColorStop(0, `rgba(${l[3]},${l[4]})`);
@@ -243,51 +253,674 @@ function paintScene(ctx) {
     ctx.beginPath(); ctx.arc(lx, ly, lr*0.55, 0, Math.PI*2); ctx.fill();
   }
 }
+// The car ahead: dark silhouette with glowing taillights and their road reflections
+function carAhead(ctx, hz, o = {}) {
+  const sc = o.scale || 1, tl = o.tail || 1;
+  const cx = W*0.5, cw = Math.min(W*0.34, 300)*sc, cy = hz - cw*0.02;
+  sceneInfo = { cx, cy, cw, hz };
+  ctx.fillStyle = o.body || 'rgba(28,32,40,0.92)';
+  ctx.beginPath();
+  ctx.moveTo(cx - cw/2, cy + cw*0.30);
+  ctx.lineTo(cx - cw/2, cy + cw*0.02);
+  ctx.quadraticCurveTo(cx - cw/2, cy - cw*0.10, cx - cw*0.36, cy - cw*0.13);
+  ctx.quadraticCurveTo(cx - cw*0.30, cy - cw*0.30, cx - cw*0.16, cy - cw*0.33);
+  ctx.lineTo(cx + cw*0.16, cy - cw*0.33);
+  ctx.quadraticCurveTo(cx + cw*0.30, cy - cw*0.30, cx + cw*0.36, cy - cw*0.13);
+  ctx.quadraticCurveTo(cx + cw/2, cy - cw*0.10, cx + cw/2, cy + cw*0.02);
+  ctx.lineTo(cx + cw/2, cy + cw*0.30);
+  ctx.closePath(); ctx.fill();
+  for (const s of [-1, 1]) {
+    const lx = cx + s*cw*0.36, ly = cy - cw*0.02;
+    const glow = ctx.createRadialGradient(lx, ly, 0, lx, ly, cw*0.22*tl);
+    glow.addColorStop(0, 'rgba(255,60,40,0.95)');
+    glow.addColorStop(0.25, 'rgba(255,40,30,0.55)');
+    glow.addColorStop(1, 'rgba(255,30,20,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(lx, ly, cw*0.22*tl, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#ff5040';
+    ctx.beginPath(); ctx.ellipse(lx, ly, cw*0.075, cw*0.05, 0, 0, Math.PI*2); ctx.fill();
+    const rl = ctx.createLinearGradient(0, cy + cw*0.1, 0, cy + cw*0.9);
+    rl.addColorStop(0, `rgba(255,60,40,${0.4*tl})`);
+    rl.addColorStop(1, 'rgba(255,60,40,0)');
+    ctx.fillStyle = rl;
+    ctx.beginPath(); ctx.ellipse(lx, cy + cw*0.5, cw*0.05, cw*0.42, 0, 0, Math.PI*2); ctx.fill();
+  }
+}
+function poly(ctx, pts, fill) {
+  ctx.fillStyle = fill; ctx.beginPath();
+  pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+  ctx.closePath(); ctx.fill();
+}
+function laneLines(ctx, hz, a) {   // dashed edge lines running off to the horizon
+  ctx.strokeStyle = `rgba(235,235,225,${a})`;
+  for (const s of [-1, 1]) {
+    for (let k = 0; k < 9; k++) {
+      const t0 = Math.pow(k/9, 2), t1 = Math.pow((k + 0.45)/9, 2);
+      const x0 = W*(0.5 + s*0.03) + s*W*0.42*t0, y0 = hz + (H - hz)*t0;
+      const x1 = W*(0.5 + s*0.03) + s*W*0.42*t1, y1 = hz + (H - hz)*t1;
+      ctx.lineWidth = 1 + 6*t1;
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+    }
+  }
+}
 
-// Static mist of micro-droplets clinging to the glass
-let mist = [];
+// 1. A dusk drive in the rain: grey sky, dark treeline, wet road, the car ahead
+function paintDusk(ctx) {
+  const hz = H * 0.58;
+  const sg = ctx.createLinearGradient(0, 0, 0, hz);
+  sg.addColorStop(0, '#5c6d80');
+  sg.addColorStop(0.55, '#8496a6');
+  sg.addColorStop(1, '#b9bfb9');
+  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, hz + 2);
+  // Warm break in the clouds near the horizon
+  const hg = ctx.createRadialGradient(W*0.46, hz*0.96, 0, W*0.46, hz*0.96, W*0.42);
+  hg.addColorStop(0, 'rgba(236,208,166,0.5)');
+  hg.addColorStop(1, 'rgba(236,208,166,0)');
+  ctx.fillStyle = hg; ctx.fillRect(0, 0, W, hz + 2);
+  // Heavy cloud masses, so drop lenses have something to refract even high up
+  cloudMasses(ctx, [
+    [0.12,0.10,0.30,'42,54,68',0.65],[0.5,0.05,0.36,'38,48,62',0.7],
+    [0.85,0.12,0.28,'46,58,72',0.6],[0.3,0.22,0.22,'56,68,82',0.55],
+    [0.7,0.25,0.24,'50,62,76',0.55],[0.22,0.16,0.14,'214,224,232',0.5],
+    [0.6,0.14,0.16,'222,230,236',0.45],[0.92,0.28,0.13,'210,222,230',0.4],
+    [0.42,0.33,0.18,'200,214,224',0.4],[0.05,0.3,0.15,'48,60,74',0.5]]);
+  const gg = ctx.createLinearGradient(0, hz, 0, H);
+  gg.addColorStop(0, '#6e746e'); gg.addColorStop(0.3, '#4d5452'); gg.addColorStop(1, '#2c3336');
+  ctx.fillStyle = gg; ctx.fillRect(0, hz, W, H - hz);
+  treeline(ctx, hz, 'rgba(52,66,52,0.9)', 'rgba(30,40,32,0.95)');
+  carAhead(ctx, hz);
+  staticLights(ctx, [[0.08,0.34,16,'255,190,120',0.9],[0.2,0.4,10,'255,200,140',0.7],
+    [0.86,0.36,14,'255,185,110',0.85],[0.94,0.44,9,'220,230,255',0.6],
+    [0.3,0.3,7,'220,235,255',0.5],[0.65,0.33,8,'255,195,130',0.55]]);
+}
+
+// 2. Night drive: city glow under the clouds, lit windows, our headlights on the road
+function paintNight(ctx) {
+  const hz = H * 0.58;
+  const sg = ctx.createLinearGradient(0, 0, 0, hz);
+  sg.addColorStop(0, '#060a13'); sg.addColorStop(0.6, '#111927'); sg.addColorStop(1, '#2b2a33');
+  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, hz + 2);
+  const cg = ctx.createRadialGradient(W*0.5, hz, 0, W*0.5, hz, W*0.65);
+  cg.addColorStop(0, 'rgba(255,140,70,0.30)'); cg.addColorStop(1, 'rgba(255,140,70,0)');
+  ctx.fillStyle = cg; ctx.fillRect(0, 0, W, hz + 2);
+  cloudMasses(ctx, [[0.2,0.12,0.3,'38,38,50',0.6],[0.6,0.08,0.34,'30,32,44',0.65],
+    [0.85,0.2,0.26,'70,56,56',0.4],[0.4,0.3,0.25,'84,66,60',0.35],[0.1,0.3,0.18,'60,50,52',0.35]]);
+  // far city: blocks with lit windows along the horizon
+  let x = 0;
+  while (x < W) {
+    const bw = 26 + rnd()*54, bh = H*(0.03 + rnd()*0.1);
+    ctx.fillStyle = '#0b0e15'; ctx.fillRect(x, hz - bh, bw, bh + 2);
+    for (let wy = hz - bh + 5; wy < hz - 4; wy += 7)
+      for (let wx = x + 4; wx < x + bw - 4; wx += 6)
+        if (rnd() < 0.28) {
+          ctx.fillStyle = rnd() < 0.8 ? 'rgba(255,205,130,0.8)' : 'rgba(190,215,255,0.7)';
+          ctx.fillRect(wx, wy, 3, 4);
+        }
+    x += bw + rnd()*6;
+  }
+  const gg = ctx.createLinearGradient(0, hz, 0, H);
+  gg.addColorStop(0, '#1b1e23'); gg.addColorStop(1, '#0a0c0e');
+  ctx.fillStyle = gg; ctx.fillRect(0, hz, W, H - hz);
+  // our own headlights washing the road ahead
+  ctx.save(); ctx.translate(W*0.5, H); ctx.scale(1, 0.55);
+  const hl = ctx.createRadialGradient(0, 0, 0, 0, 0, W*0.55);
+  hl.addColorStop(0, 'rgba(255,238,205,0.32)'); hl.addColorStop(1, 'rgba(255,238,205,0)');
+  ctx.fillStyle = hl; ctx.beginPath(); ctx.arc(0, 0, W*0.55, 0, TAU); ctx.fill();
+  ctx.restore();
+  laneLines(ctx, hz, 0.5);
+  treeline(ctx, hz, 'rgba(6,9,10,0.95)', 'rgba(4,6,7,0.97)');
+  carAhead(ctx, hz, { body:'rgba(12,14,20,0.95)', tail:1.35 });
+  // street lamps marching off to the horizon, each with a long wet reflection
+  const L = [];
+  for (const s of [-1, 1]) for (const k of [0.12, 0.3, 0.55, 0.9]) {
+    const lx = 0.5 + s*(0.06 + 0.42*k), ly = 0.55 - 0.3*k;
+    L.push([lx, ly, 4 + 15*k, '255,176,92', 0.95]);
+    const rg = ctx.createLinearGradient(0, hz, 0, H);
+    rg.addColorStop(0, 'rgba(255,170,80,0.28)'); rg.addColorStop(1, 'rgba(255,170,80,0)');
+    ctx.fillStyle = rg;
+    ctx.beginPath(); ctx.ellipse(W*lx, hz + (H - hz)*0.35*(0.3 + k), 3 + 10*k, (H - hz)*0.32*(0.4 + k), 0, 0, TAU); ctx.fill();
+  }
+  L.push([0.535, 0.5, 4, '120,255,150', 0.9]);   // a green light far down the road
+  staticLights(ctx, L);
+}
+
+// 3. Tunnel: orange sodium lamps on the ceiling, tiled walls, daylight at the end
+function paintTunnel(ctx) {
+  const vx = W*0.5, vy = H*0.5, ew = Math.min(W, H)*0.2, eh = ew*0.62;
+  const ex0 = vx - ew/2, ex1 = vx + ew/2, ey0 = vy - eh*0.7, ey1 = vy + eh*0.3, fy = H*0.84;
+  const cg = ctx.createLinearGradient(0, 0, 0, ey0);
+  cg.addColorStop(0, '#1d1812'); cg.addColorStop(1, '#3b3225');
+  poly(ctx, [[0,0],[W,0],[ex1,ey0],[ex0,ey0]], cg);
+  for (const s of [-1, 1]) {
+    const sx = s < 0 ? 0 : W, ex = s < 0 ? ex0 : ex1;
+    const wg = ctx.createLinearGradient(sx, 0, ex, 0);
+    wg.addColorStop(0, '#6b5a40'); wg.addColorStop(0.6, '#4a3e2e'); wg.addColorStop(1, '#2d261d');
+    poly(ctx, [[sx,0],[ex,ey0],[ex,ey1],[sx,fy]], wg);
+    // tile seams running into the distance
+    ctx.strokeStyle = 'rgba(20,14,8,0.35)'; ctx.lineWidth = 1.2;
+    for (const f of [0.25, 0.5, 0.75]) {
+      ctx.beginPath(); ctx.moveTo(sx, fy*f); ctx.lineTo(ex, ey0 + (ey1 - ey0)*f); ctx.stroke();
+    }
+    for (const d of [0.04, 0.1, 0.19, 0.32, 0.5, 0.74]) {
+      const px = ex + (sx - ex)*d;
+      ctx.lineWidth = 0.8 + 3*d;
+      ctx.beginPath(); ctx.moveTo(px, ey0 + (0 - ey0)*d); ctx.lineTo(px, ey1 + (fy - ey1)*d); ctx.stroke();
+    }
+  }
+  const rg = ctx.createLinearGradient(0, ey1, 0, H);
+  rg.addColorStop(0, '#3a3026'); rg.addColorStop(1, '#14110d');
+  poly(ctx, [[0,fy],[ex0,ey1],[ex1,ey1],[W,fy],[W,H],[0,H]], rg);
+  // daylight at the far end, glowing into the tunnel
+  const og = ctx.createRadialGradient(vx, vy, 0, vx, vy, ew*1.8);
+  og.addColorStop(0, 'rgba(235,240,236,0.75)'); og.addColorStop(1, 'rgba(235,240,236,0)');
+  ctx.fillStyle = og; ctx.fillRect(vx - ew*1.8, vy - ew*1.8, ew*3.6, ew*3.6);
+  ctx.fillStyle = '#dfe5e4'; ctx.fillRect(ex0, ey0, ew, ey1 - ey0);
+  ctx.fillStyle = 'rgba(90,110,90,0.7)'; ctx.fillRect(ex0, ey1 - (ey1 - ey0)*0.28, ew, (ey1 - ey0)*0.12);
+  laneLines(ctx, ey1, 0.35);
+  // rows of ceiling lamps, getting bigger as they come closer
+  const lamps = [];
+  for (const s of [-1, 1]) {
+    const cx0 = s < 0 ? ex0 + ew*0.18 : ex1 - ew*0.18, tx = s < 0 ? W*0.16 : W*0.84;
+    for (const d of [0.05, 0.11, 0.19, 0.3, 0.45, 0.66, 0.94]) {
+      const lx = cx0 + (tx - cx0)*d, ly = ey0 + (0 - ey0)*d*0.98;
+      lamps.push([lx/W, ly/H, 3 + 22*d, '255,164,70', 0.95]);
+      const gl = ctx.createRadialGradient(lx, ly + 20*d, 0, lx, ly + 20*d, 160*d + 20);
+      gl.addColorStop(0, 'rgba(255,160,70,0.22)'); gl.addColorStop(1, 'rgba(255,160,70,0)');
+      ctx.fillStyle = gl; ctx.fillRect(lx - 180, ly - 180, 360, 380);
+    }
+  }
+  staticLights(ctx, lamps);
+  carAhead(ctx, H*0.6, { scale:0.85, body:'rgba(22,20,20,0.95)', tail:1.2 });
+  ctx.fillStyle = 'rgba(255,140,40,0.07)'; ctx.fillRect(0, 0, W, H);
+  sceneInfo.tun = { ex0, ex1, ey0, ew };
+}
+
+// 4. Car wash: big spinning blue and green brushes (no pink, so nothing looks like Ruth's drop), neon tubes, the exit door
+function paintCarWash(ctx) {
+  const bw = ctx.createLinearGradient(0, 0, 0, H);
+  bw.addColorStop(0, '#16222c'); bw.addColorStop(0.75, '#23323d'); bw.addColorStop(1, '#10171c');
+  ctx.fillStyle = bw; ctx.fillRect(0, 0, W, H);
+  // exit door: grey daylight behind hanging plastic strips
+  const dx0 = W*0.33, dx1 = W*0.67, dy0 = H*0.24, dy1 = H*0.78;
+  const dg = ctx.createLinearGradient(0, dy0, 0, dy1);
+  dg.addColorStop(0, '#c9d2d8'); dg.addColorStop(0.62, '#aab4b8'); dg.addColorStop(0.63, '#6f7a74'); dg.addColorStop(1, '#4b5452');
+  ctx.fillStyle = dg; ctx.fillRect(dx0, dy0, dx1 - dx0, dy1 - dy0);
+  for (let sx = dx0; sx < dx1; sx += W*0.022) {
+    ctx.fillStyle = `rgba(40,70,85,${0.18 + rnd()*0.2})`;
+    ctx.fillRect(sx, dy0, W*0.018, (dy1 - dy0)*(0.75 + rnd()*0.2));
+  }
+  // wet concrete floor with coloured reflections
+  const fg = ctx.createLinearGradient(0, H*0.78, 0, H);
+  fg.addColorStop(0, '#3b464c'); fg.addColorStop(1, '#151b1f');
+  ctx.fillStyle = fg; ctx.fillRect(0, H*0.78, W, H*0.22);
+  // neon tubes along the ceiling
+  for (const [y, rgb] of [[0.09, '255,190,70'], [0.15, '70,220,255']]) {
+    const g = ctx.createLinearGradient(0, H*y - 40, 0, H*y + 40);
+    g.addColorStop(0, `rgba(${rgb},0)`); g.addColorStop(0.5, `rgba(${rgb},0.45)`); g.addColorStop(1, `rgba(${rgb},0)`);
+    ctx.fillStyle = g; ctx.fillRect(W*0.2, H*y - 40, W*0.6, 80);
+    ctx.fillStyle = `rgba(${rgb},0.95)`; ctx.fillRect(W*0.24, H*y - 3, W*0.52, 6);
+    const r = ctx.createLinearGradient(0, H*0.8, 0, H);
+    r.addColorStop(0, `rgba(${rgb},0.22)`); r.addColorStop(1, `rgba(${rgb},0)`);
+    ctx.fillStyle = r; ctx.fillRect(W*0.3, H*0.8, W*0.4, H*0.2);
+  }
+  // the brushes: tall cylinders made of soft coloured strips
+  for (const [cx, rgb] of [[0.11, '40,130,240'], [0.89, '60,190,110']]) {
+    const x0 = W*cx - W*0.12, x1 = W*cx + W*0.12;
+    const g = ctx.createLinearGradient(x0, 0, x1, 0);
+    g.addColorStop(0, `rgba(${rgb},0.25)`); g.addColorStop(0.4, `rgba(${rgb},0.95)`);
+    g.addColorStop(0.6, `rgba(${rgb},0.95)`); g.addColorStop(1, `rgba(${rgb},0.25)`);
+    ctx.fillStyle = g; ctx.fillRect(x0, H*0.02, x1 - x0, H*0.9);
+    for (let i = 0; i < 46; i++) {
+      const sx = x0 + (x1 - x0)*rnd();
+      ctx.strokeStyle = rnd() < 0.5 ? 'rgba(255,255,255,0.25)' : 'rgba(0,10,30,0.25)';
+      ctx.lineWidth = 1 + rnd()*3;
+      ctx.beginPath(); ctx.moveTo(sx, H*0.02);
+      ctx.bezierCurveTo(sx + 14, H*0.3, sx - 14, H*0.6, sx + 6, H*0.92); ctx.stroke();
+    }
+    ctx.fillStyle = 'rgba(30,34,40,0.9)'; ctx.fillRect(W*cx - 6, 0, 12, H*0.04);
+  }
+  sceneInfo = { cx: W*0.5, cy: H*0.6, cw: Math.min(W*0.34, 300), hz: H*0.6 };
+}
+
+// 5. Rainbow sky: low sun behind us lights the rain, and a rainbow arcs over the road
+function paintRainbowSky(ctx) {
+  const hz = H * 0.6;
+  const sg = ctx.createLinearGradient(0, 0, 0, hz);
+  sg.addColorStop(0, '#56617a'); sg.addColorStop(0.5, '#8c8a96'); sg.addColorStop(1, '#e6c493');
+  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, hz + 2);
+  cloudMasses(ctx, [[0.15,0.08,0.32,'60,66,86',0.75],[0.6,0.04,0.38,'66,72,92',0.7],
+    [0.9,0.18,0.24,'84,86,104',0.55],[0.35,0.26,0.2,'255,214,170',0.35],[0.75,0.3,0.18,'255,200,150',0.35]]);
+  // the sky is brighter inside a rainbow, just like a real one
+  const cx = W*0.5, cy = hz + H*0.04, R = Math.min(W*0.46, H*0.62);
+  const ig = ctx.createRadialGradient(cx, cy, 0, cx, cy, R);
+  ig.addColorStop(0, 'rgba(255,240,215,0.2)'); ig.addColorStop(0.9, 'rgba(255,240,215,0.12)'); ig.addColorStop(1, 'rgba(255,240,215,0)');
+  ctx.fillStyle = ig; ctx.beginPath(); ctx.arc(cx, cy, R, Math.PI, TAU); ctx.fill();
+  const bands = 14, bw = R*0.012;
+  for (let i = 0; i < bands; i++) {   // red on the outside, violet inside
+    ctx.strokeStyle = `hsla(${i*270/bands},90%,60%,0.32)`; ctx.lineWidth = bw*1.4;
+    ctx.beginPath(); ctx.arc(cx, cy, R - i*bw, Math.PI, TAU); ctx.stroke();
+  }
+  for (let i = 0; i < bands; i++) {   // a faint second bow, colours flipped
+    ctx.strokeStyle = `hsla(${270 - i*270/bands},80%,62%,0.1)`; ctx.lineWidth = bw*1.6;
+    ctx.beginPath(); ctx.arc(cx, cy, R*1.18 + i*bw*1.3, Math.PI, TAU); ctx.stroke();
+  }
+  const gg = ctx.createLinearGradient(0, hz, 0, H);
+  gg.addColorStop(0, '#8a7d6a'); gg.addColorStop(0.35, '#5a5248'); gg.addColorStop(1, '#2e2a26');
+  ctx.fillStyle = gg; ctx.fillRect(0, hz, W, H - hz);
+  const sh = ctx.createLinearGradient(0, hz, 0, H);   // warm sheen on the wet road
+  sh.addColorStop(0, 'rgba(255,215,160,0.3)'); sh.addColorStop(1, 'rgba(255,215,160,0)');
+  ctx.fillStyle = sh; ctx.beginPath(); ctx.ellipse(W*0.5, hz + (H - hz)*0.4, W*0.22, (H - hz)*0.45, 0, 0, TAU); ctx.fill();
+  treeline(ctx, hz, 'rgba(92,100,52,0.92)', 'rgba(44,46,30,0.95)');
+  // sunlit treetops
+  ctx.fillStyle = 'rgba(255,205,120,0.18)';
+  for (const t of [0.06, 0.16, 0.7, 0.8, 0.9]) { ctx.beginPath(); ctx.arc(W*t, hz - 40, 26, 0, TAU); ctx.fill(); }
+  carAhead(ctx, hz);
+}
+
+let sceneInfo = null;
+
+// A tiny condensation bead: dark rim where it bends the dark world, a pale body,
+// and a pin of sky light.
+function drawBead(ctx, x, y, r) {
+  ctx.fillStyle = 'rgba(10,18,26,0.34)';
+  ctx.beginPath(); ctx.arc(x + r*0.1, y + r*0.2, r, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(206,220,232,0.38)';
+  ctx.beginPath(); ctx.arc(x, y, r*0.82, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.8)';
+  ctx.beginPath(); ctx.arc(x - r*0.3, y - r*0.34, Math.max(0.35, r*0.3), 0, TAU); ctx.fill();
+}
+
+// Cheap, filter-free heavy blur: shrink hard, then let smoothing scale it back up.
+// (Works on every iPad Safari, even ones without canvas `filter`.)
+function softCopy(src, dst, factor, pad) {
+  const s1 = document.createElement('canvas');
+  s1.width = Math.max(2, Math.round(src.width / 4)); s1.height = Math.max(2, Math.round(src.height / 4));
+  const s2 = document.createElement('canvas');
+  s2.width = Math.max(2, Math.round(src.width / factor)); s2.height = Math.max(2, Math.round(src.height / factor));
+  const c1 = s1.getContext('2d'), c2 = s2.getContext('2d'), cd = dst.getContext('2d');
+  c1.imageSmoothingQuality = c2.imageSmoothingQuality = cd.imageSmoothingQuality = 'high';
+  c1.drawImage(src, 0, 0, s1.width, s1.height);
+  c2.drawImage(s1, 0, 0, s2.width, s2.height);
+  cd.setTransform(1, 0, 0, 1, 0, 0);
+  cd.drawImage(s2, -pad, -pad, dst.width + pad*2, dst.height + pad*2);
+}
+
 function buildBackground() {
+  const P = place();
+  paintedPlace = P;
+  if (sceneCanvas.width !== W*DPR || sceneCanvas.height !== H*DPR) {
+    sceneCanvas.width = W*DPR; sceneCanvas.height = H*DPR;
+  }
   const sCtx = sceneCanvas.getContext('2d');
+  sCtx.setTransform(1, 0, 0, 1, 0, 0);
   sCtx.clearRect(0, 0, sceneCanvas.width, sceneCanvas.height);
   paintScene(sCtx);
 
-  // Refraction source: slightly blurred, brighter, punchier than the sharp scene
+  // Refraction source: barely blurred, brighter, punchier than the sharp scene —
+  // drops show a crisp little upside-down picture of the road
   const rCtx = refractCanvas.getContext('2d');
   rCtx.setTransform(1, 0, 0, 1, 0, 0);
   rCtx.clearRect(0, 0, refractCanvas.width, refractCanvas.height);
-  rCtx.filter = `blur(${1.5*DPR}px) brightness(1.26) saturate(1.2)`;
-  rCtx.drawImage(sceneCanvas, 0, 0);
+  rCtx.filter = `blur(${3*RS}px) brightness(1.22) saturate(1.25) contrast(1.08)`;
+  rCtx.drawImage(sceneCanvas, 0, 0, refractCanvas.width, refractCanvas.height);
   rCtx.filter = 'none';
 
-  // Backdrop: heavy out-of-focus blur + glass tint + vignette
+  // Clear-glass view (what you see where water has wiped the fog away):
+  // out of focus, but noticeably sharper than the fogged glass
   bCtx.setTransform(1, 0, 0, 1, 0, 0);
   bCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
-  bCtx.filter = `blur(${14*DPR}px) saturate(1.05)`;
-  // draw scaled up slightly so blur doesn't bleed transparent edges in
+  bCtx.filter = `blur(${7*DPR}px) saturate(1.08)`;
   const pad = 30 * DPR;
   bCtx.drawImage(sceneCanvas, -pad, -pad, bgCanvas.width + pad*2, bgCanvas.height + pad*2);
   bCtx.filter = 'none';
   bCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
   const tint = bCtx.createLinearGradient(0, 0, 0, H);
-  tint.addColorStop(0, 'rgba(160,180,200,0.10)');
-  tint.addColorStop(1, 'rgba(60,80,100,0.14)');
+  tint.addColorStop(0, P.tint[0]);
+  tint.addColorStop(1, P.tint[1]);
   bCtx.fillStyle = tint; bCtx.fillRect(0, 0, W, H);
   const vg = bCtx.createRadialGradient(W/2, H/2, Math.min(W,H)*0.4, W/2, H/2, Math.max(W,H)*0.75);
   vg.addColorStop(0, 'rgba(10,18,26,0)');
   vg.addColorStop(1, 'rgba(10,18,26,0.30)');
   bCtx.fillStyle = vg; bCtx.fillRect(0, 0, W, H);
 
-  mist = [];
-  const n = Math.floor((W*H)/2600);
+  // Fogged glass: a very soft, paler copy of the view, carpeted in tiny beads.
+  // Kept fully opaque; the fog canvas's CSS opacity sets how thick the haze looks.
+  const gCtx = fogSrc.getContext('2d');
+  gCtx.setTransform(1, 0, 0, 1, 0, 0);
+  gCtx.fillStyle = P.fog; gCtx.fillRect(0, 0, fogSrc.width, fogSrc.height);
+  softCopy(sceneCanvas, fogSrc, 28, 40*FS);
+  gCtx.setTransform(FS, 0, 0, FS, 0, 0);
+  gCtx.fillStyle = P.haze; gCtx.fillRect(0, 0, W, H);
+  gCtx.fillStyle = vg; gCtx.fillRect(0, 0, W, H);
+  const n = Math.floor((W*H)/620);
   for (let i = 0; i < n; i++) {
-    mist.push({ x: Math.random()*W, y: Math.random()*H, r: 0.5 + Math.random()*1.7 });
+    const r = Math.random() < 0.86 ? 0.35 + Math.random()*0.9 : 1.1 + Math.random()*1.9;
+    drawBead(gCtx, Math.random()*W, Math.random()*H, r);
   }
-  for (const m of mist) {
-    bCtx.fillStyle = 'rgba(15,25,35,0.22)';
-    bCtx.beginPath(); bCtx.arc(m.x, m.y, m.r, 0, Math.PI*2); bCtx.fill();
-    bCtx.fillStyle = 'rgba(235,245,255,0.5)';
-    bCtx.beginPath(); bCtx.arc(m.x - m.r*0.35, m.y - m.r*0.35, m.r*0.45, 0, Math.PI*2); bCtx.fill();
+  if (P.carwash) {   // soap suds clinging to the glass
+    for (let i = 0; i < 24; i++) {
+      const fx = Math.random()*W, fy = Math.random()*H, sp = 12 + Math.random()*34;
+      const n = 14 + Math.floor(Math.random()*30);
+      for (let j = 0; j < n; j++) {
+        const bx = fx + (Math.random() - 0.5)*sp*2, by = fy + (Math.random() - 0.5)*sp*1.2;
+        const br = 1.5 + Math.random()*5.5;
+        gCtx.fillStyle = 'rgba(250,252,255,0.42)';
+        gCtx.beginPath(); gCtx.arc(bx, by, br, 0, TAU); gCtx.fill();
+        gCtx.strokeStyle = 'rgba(160,180,205,0.55)'; gCtx.lineWidth = 0.6; gCtx.stroke();
+        gCtx.fillStyle = 'rgba(255,255,255,0.9)';
+        gCtx.beginPath(); gCtx.arc(bx - br*0.35, by - br*0.35, br*0.25, 0, TAU); gCtx.fill();
+      }
+    }
   }
+  fCtx.setTransform(1, 0, 0, 1, 0, 0);
+  fCtx.globalCompositeOperation = 'source-over'; fCtx.globalAlpha = 1;
+  fCtx.clearRect(0, 0, fogCanvas.width, fogCanvas.height);
+  fCtx.drawImage(fogSrc, 0, 0);
+  fCtx.setTransform(FS, 0, 0, FS, 0, 0);
+
+  // the sharp scene is only needed while building — free its memory (iPad)
+  sceneCanvas.width = sceneCanvas.height = 1;
+}
+
+// ─── GLASS: FOG, STREAKS, RAIN HITS ───────────────────────────────────────────
+// Soft round eraser used to wipe the fog
+const brush = document.createElement('canvas');
+brush.width = brush.height = 64;
+{
+  const b = brush.getContext('2d');
+  const g = b.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, 'rgba(0,0,0,1)');
+  g.addColorStop(0.55, 'rgba(0,0,0,0.85)');
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  b.fillStyle = g; b.fillRect(0, 0, 64, 64);
+}
+function wipe(x, y, r, a) {
+  fCtx.globalAlpha = a;
+  fCtx.drawImage(brush, x - r, y - r, r*2, r*2);
+}
+
+let fogTick = 0, frameNo = 0, impacts = [];
+function updateFog() {
+  fogTick++;
+  fCtx.globalCompositeOperation = 'destination-out';
+  for (const d of drops) {
+    if (d.opacity < 0.5) continue;
+    if (d.lx === undefined) { d.lx = d.x; d.ly = d.y; }
+    const dx = d.x - d.lx, dy = d.y - d.ly, dist = Math.hypot(dx, dy);
+    const rr = d.r * d.scale;
+    if (dist > 0.6 && dist < 140) {
+      // A moving drop leaves a clear, slightly ragged track a bit narrower than itself
+      const steps = Math.min(40, Math.ceil(dist / Math.max(2, rr*0.35)));
+      for (let i = 1; i <= steps; i++) {
+        const t = i/steps, py = d.ly + dy*t;
+        const jx = Math.sin(py*0.09 + d.p1) * rr * 0.13;
+        wipe(d.lx + dx*t + jx, py, rr * (0.72 + 0.12*Math.sin(py*0.21 + d.p2)), 0.55);
+      }
+    } else if ((fogTick + d.id) % 3 === 0) {
+      wipe(d.x, d.y, rr*1.08, 0.3);   // a resting drop keeps the glass around it clear
+    }
+    d.lx = d.x; d.ly = d.y;
+  }
+
+  // Raindrops still hitting the glass: each punches a little clear spot,
+  // leaves a bead and some spatter, and flashes a tiny ring
+  if (Math.random() < place().rain) {
+    const x = Math.random()*W, y = Math.random()*H, r = 0.9 + Math.random()*2.2;
+    wipe(x, y, r*3.2, 0.85);
+    fCtx.globalCompositeOperation = 'source-over'; fCtx.globalAlpha = 1;
+    drawBead(fCtx, x, y, r);
+    const ns = 2 + Math.floor(Math.random()*4);
+    for (let i = 0; i < ns; i++) {
+      const a = Math.random()*TAU, dd = r*(2 + Math.random()*3.5);
+      drawBead(fCtx, x + Math.cos(a)*dd, y + Math.sin(a)*dd, 0.3 + Math.random()*r*0.35);
+    }
+    if (impacts.length < 20) impacts.push({ x, y, r, t: 0 });
+  }
+  fCtx.globalCompositeOperation = 'source-over';
+
+  // Condensation creeps back over wiped glass (mostly back in ~20 s).
+  // Done in small, infrequent steps: a full-screen copy is the priciest thing here.
+  if (fogTick % 5 === 0) {
+    fCtx.save(); fCtx.setTransform(1, 0, 0, 1, 0, 0);
+    fCtx.globalAlpha = 0.02; fCtx.drawImage(fogSrc, 0, 0);
+    fCtx.restore();
+  }
+  fCtx.globalAlpha = 1;
+}
+
+// ─── THE WORLD OUTSIDE: lights that move ──────────────────────────────────────
+// Street lamps drifting past, the odd oncoming car, and the car ahead braking.
+// Drawn as soft bokeh discs on their own small layer, glowing through the fog.
+let lamps = [], oncoming = [], spray = [], tunT = 0, brake = { v: 0, target: 0, t: 200 }, lightsDrawn = true;
+function bokeh(x, y, r, rgb, a) {
+  const g = lCtx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, `rgba(${rgb},${a})`);
+  g.addColorStop(0.55, `rgba(${rgb},${a*0.75})`);
+  g.addColorStop(0.85, `rgba(${rgb},${a*0.3})`);
+  g.addColorStop(1, `rgba(${rgb},0)`);
+  lCtx.fillStyle = g; lCtx.fillRect(x - r, y - r, r*2, r*2);
+}
+function glow(x, y, r, rgb, a) {
+  const g = lCtx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, `rgba(${rgb},${a})`);
+  g.addColorStop(0.3, `rgba(${rgb},${a*0.45})`);
+  g.addColorStop(1, `rgba(${rgb},0)`);
+  lCtx.fillStyle = g; lCtx.fillRect(x - r, y - r, r*2, r*2);
+}
+function updateLights() {
+  const S = sceneInfo; if (!S) return;
+  const P = place();
+  brake.t--;
+  if (!P.brake) { brake.target = 0; brake.t = 200; }
+  if (brake.t <= 0) {
+    brake.target = brake.target ? 0 : 1;
+    brake.t = brake.target ? 70 + Math.random()*110 : 360 + Math.random()*480;
+  }
+  brake.v += (brake.target - brake.v) * 0.1;
+  if (Math.random() < P.lamps && lamps.length < 3)
+    lamps.push({ side: Math.random() < 0.5 ? -1 : 1, t: 0, dur: 520 + Math.random()*260,
+                 rgb: Math.random() < 0.75 ? '255,188,112' : '214,228,255' });
+  if (Math.random() < P.oncoming && !oncoming.length) oncoming.push({ t: 0, dur: 360 + Math.random()*120 });
+  // tunnel: ceiling lamps rush past overhead in pairs, every half second
+  if (P.tunnel && S.tun && --tunT <= 0) {
+    tunT = 34;
+    for (const side of [-1, 1]) lamps.push({ tun: true, side, t: 0, dur: 95, rgb: '255,165,70' });
+  }
+  // car wash: coloured spray drifting down in the neon light
+  if (P.carwash && Math.random() < 0.08 && spray.length < 8) {
+    const rgb = ['80,210,255','255,220,90','130,255,170'][Math.floor(Math.random()*3)];
+    spray.push({ x: Math.random()*W, y: -30, vy: 2 + Math.random()*3, r: 10 + Math.random()*20, rgb, a: 0.18 + Math.random()*0.2 });
+  }
+
+  const busy = brake.v > 0.02 || lamps.length || oncoming.length || P.carwash;
+  if (!busy && !lightsDrawn) return;
+  lCtx.clearRect(0, 0, W, H);
+  lightsDrawn = busy;
+  // an empty layer still costs the iPad a blend every frame, so hide it when idle
+  lightCanvas.style.visibility = busy ? 'visible' : 'hidden';
+  if (!busy) return;
+  lCtx.globalCompositeOperation = 'lighter';
+
+  if (brake.v > 0.02) {
+    for (const s of [-1, 1]) {
+      const lx = S.cx + s*S.cw*0.36, ly = S.cy - S.cw*0.02;
+      glow(lx, ly, S.cw*0.34, '255,40,28', 0.5*brake.v);
+      glow(lx, S.cy + S.cw*0.55, S.cw*0.24, '255,40,28', 0.18*brake.v);   // on the wet road
+    }
+  }
+  for (const l of lamps) {
+    l.t++;
+    const p = Math.min(1, l.t/l.dur), e = p*p;
+    if (l.tun) {
+      const T = S.tun, cx0 = l.side < 0 ? T.ex0 + T.ew*0.18 : T.ex1 - T.ew*0.18, tx = l.side < 0 ? W*0.16 : W*0.84;
+      const d = e*1.3;
+      bokeh(cx0 + (tx - cx0)*d, T.ey0*(1 - d*0.98), 6 + 64*d, l.rgb, 0.6*Math.sin(Math.PI*Math.min(1, p)));
+      continue;
+    }
+    const x = S.cx + l.side*W*(0.12 + 0.62*e), y = S.hz - H*(0.07 + 0.34*e);
+    bokeh(x, y, 8 + 46*e, l.rgb, 0.5*Math.sin(Math.PI*Math.min(1, p)));
+  }
+  lamps = lamps.filter(l => l.t < l.dur);
+  for (const o of oncoming) {
+    o.t++;
+    const p = Math.min(1, o.t/o.dur), e = p*p;   // dur is fractional, so t can step past it (NaN alpha froze the game)
+    const x = S.cx - W*(0.05 + 0.62*e), y = S.hz + H*(0.01 + 0.10*e);
+    const r = 5 + 34*e, a = Math.min(1, p*5) * Math.pow(1 - p, 0.6) * 0.95;
+    for (const s of [-1, 1]) {
+      bokeh(x + s*r*1.15, y, r, '255,246,226', a);
+      glow(x + s*r*1.15, y + r*2.2, r*1.3, '255,240,210', a*0.25);   // road shine
+    }
+  }
+  oncoming = oncoming.filter(o => o.t < o.dur);
+  if (P.carwash) {
+    for (const sp of spray) { sp.y += sp.vy; bokeh(sp.x, sp.y, sp.r, sp.rgb, sp.a); }
+    spray = spray.filter(sp => sp.y < H + 40);
+    // light catching the brush strips as they spin
+    for (const cx of [0.11, 0.89]) for (let k = 0; k < 2; k++) {
+      const th = ((timeS*0.9 + k/2) % 1)*Math.PI, sn = Math.sin(th);
+      const bx = W*cx + Math.cos(th)*W*0.11;
+      lCtx.fillStyle = `rgba(255,255,255,${0.09*sn})`;
+      lCtx.fillRect(bx - 7*sn, H*0.02, 14*sn, H*0.9);
+    }
+  }
+  lCtx.globalCompositeOperation = 'source-over';
+}
+
+// ─── SOUND ────────────────────────────────────────────────────────────────────
+// Every sound is synthesized with Web Audio, so there are no files to load.
+// iPad only allows sound after a tap, so audio starts on the Play button.
+let actx=null, master=null, sfxOn=true, noiseBuf=null, rainG=null;
+try { sfxOn = localStorage.getItem('rw-sound')!=='off'; } catch(e) {}
+const soundBtn=document.getElementById('sound-btn');
+function showSoundBtn() { soundBtn.textContent = sfxOn ? '🔊' : '🔇'; }
+showSoundBtn();
+function audioInit() {
+  try {
+    if (!actx) {
+      const AC=window.AudioContext||window.webkitAudioContext;
+      if (!AC) return;
+      actx=new AC();
+      master=actx.createGain(); master.gain.value=sfxOn?0.9:0;
+      master.connect(actx.destination);
+      startRain();
+    }
+    if (actx.state==='suspended') actx.resume();
+  } catch(e) { actx=null; }
+}
+soundBtn.addEventListener('pointerdown',e=>e.stopPropagation());
+soundBtn.addEventListener('click',e=>{
+  e.stopPropagation();
+  sfxOn=!sfxOn; showSoundBtn();
+  try { localStorage.setItem('rw-sound', sfxOn?'on':'off'); } catch(err) {}
+  audioInit();
+  if (master) master.gain.setTargetAtTime(sfxOn?0.9:0, actx.currentTime, 0.05);
+});
+function getNoise() {   // a few seconds of soft pink noise, shared by every noisy sound
+  if (!noiseBuf) {
+    noiseBuf=actx.createBuffer(1, actx.sampleRate*4, actx.sampleRate);
+    const d=noiseBuf.getChannelData(0);
+    let b0=0,b1=0,b2=0;
+    for (let i=0;i<d.length;i++) {
+      const w=Math.random()*2-1;
+      b0=0.99765*b0+w*0.0990460; b1=0.96300*b1+w*0.2965164; b2=0.57000*b2+w*1.0526913;
+      d[i]=(b0+b1+b2+w*0.1848)*0.2;
+    }
+  }
+  return noiseBuf;
+}
+function startRain() {   // steady rain on the roof, quietly underneath everything
+  const s=actx.createBufferSource(); s.buffer=getNoise(); s.loop=true;
+  const hp=actx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=220;
+  const lp=actx.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=1700;
+  rainG=actx.createGain(); rainG.gain.value=place().rainVol;
+  s.connect(hp).connect(lp).connect(rainG).connect(master); s.start();
+}
+function setRainVol() { if (rainG) rainG.gain.setTargetAtTime(place().rainVol, actx.currentTime, 0.6); }
+function tone(f0, f1, dur, o={}) {
+  if (!actx||!sfxOn) return;
+  const {type='sine', vol=0.25, at=0, attack=0.005}=o;
+  const t=actx.currentTime+at;
+  const osc=actx.createOscillator(), g=actx.createGain();
+  osc.type=type; osc.frequency.setValueAtTime(f0,t);
+  if (f1!==f0) osc.frequency.exponentialRampToValueAtTime(f1,t+dur);
+  g.gain.setValueAtTime(0.0001,t);
+  g.gain.exponentialRampToValueAtTime(vol,t+attack);
+  g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  osc.connect(g).connect(master); osc.start(t); osc.stop(t+dur+0.03);
+}
+function hiss(dur, o={}) {
+  if (!actx||!sfxOn) return;
+  const {freq=800, f1=0, q=1, type='bandpass', vol=0.3, at=0}=o;
+  const t=actx.currentTime+at;
+  const s=actx.createBufferSource(); s.buffer=getNoise();
+  const f=actx.createBiquadFilter(); f.type=type; f.Q.value=q;
+  f.frequency.setValueAtTime(freq,t);
+  if (f1) f.frequency.exponentialRampToValueAtTime(f1,t+dur);
+  const g=actx.createGain();
+  g.gain.setValueAtTime(vol,t); g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  s.connect(f).connect(g).connect(master); s.start(t, Math.random()*3); s.stop(t+dur+0.03);
+}
+// eating quickly climbs a happy five-note scale
+const SCALE=[0,2,4,7,9,12,14,16,19,21,24];
+let comboN=0, comboT=-9;
+const sfx={
+  eat(r) {
+    comboN = (timeS-comboT<0.9) ? Math.min(comboN+1, SCALE.length-1) : 0;
+    comboT=timeS;
+    const f=500*Math.pow(2,SCALE[comboN]/12)*(r<6?1.2:1);
+    tone(f*1.6, f, 0.10, {vol:0.22});
+    tone(f*2.5, f*2, 0.06, {vol:0.06, at:0.012});
+    return comboN;
+  },
+  plop()   { hiss(0.12,{freq:380,q:1.2,vol:0.22}); tone(180,90,0.1,{type:'triangle',vol:0.12}); },
+  squish() { hiss(0.32,{freq:700,f1:140,q:2.5,vol:0.55}); tone(170,55,0.26,{type:'triangle',vol:0.28}); },
+  hurt()   { tone(440,330,0.18,{type:'triangle',vol:0.22}); tone(330,220,0.34,{type:'triangle',vol:0.22,at:0.18}); },
+  lose()   { [392,349,311,262].forEach((f,i)=>tone(f,f*0.97,0.32,{type:'triangle',vol:0.2,at:i*0.3})); },
+  power()  { [523,659,784,1047,1319,1568,2093].forEach((f,i)=>tone(f,f,0.18,{type:'triangle',vol:0.15,at:i*0.055})); },
+  chomp()  { hiss(0.08,{freq:900,q:1.5,vol:0.4}); tone(260,640,0.12,{type:'square',vol:0.06});
+             tone(880,1320,0.14,{vol:0.13,at:0.08}); },
+  tick()   { tone(1250,1250,0.05,{vol:0.09}); },
+  warn()   { tone(660,660,0.13,{type:'triangle',vol:0.2}); tone(520,520,0.18,{type:'triangle',vol:0.2,at:0.17}); },
+  wiper(d) {   // motor hum plus the rubber blade's swish up and back
+    tone(68,76,d,{type:'sawtooth',vol:0.045,attack:0.08});
+    hiss(d*0.5,{freq:700,f1:2600,q:0.9,vol:0.3});
+    hiss(d*0.5,{freq:2600,f1:700,q:0.9,vol:0.3,at:d*0.5});
+    tone(1500,2000,0.07,{vol:0.05,at:d*0.5});
+  },
+  safe()   { tone(784,784,0.12,{type:'triangle',vol:0.16}); tone(1175,1175,0.22,{type:'triangle',vol:0.16,at:0.1}); },
+  win()    { [523,659,784,1047].forEach((f,i)=>tone(f,f,0.24,{type:'triangle',vol:0.18,at:i*0.11}));
+             tone(1047,1047,0.7,{vol:0.12,at:0.44}); tone(1568,1568,0.6,{vol:0.06,at:0.5});
+             hiss(1.0,{freq:500,f1:3200,q:0.7,vol:0.16,at:0.1}); },
+};
+
+// Little words that float up over the glass ("Yum!", "Safe!")
+let pops=[];
+function pop(x,y,txt,col='#fff',size=19) { pops.push({x,y,txt,col,size,t:0}); }
+function drawPops(ctx) {
+  for (const p of pops) {
+    p.t++;
+    const k=p.t/70, yy=p.y-k*44;
+    ctx.save();
+    ctx.globalAlpha=Math.max(0,1-k*k);
+    ctx.font=`bold ${p.size}px Georgia, serif`; ctx.textAlign='center';
+    ctx.lineWidth=4; ctx.strokeStyle='rgba(20,28,38,0.6)'; ctx.lineJoin='round';
+    ctx.fillStyle=p.col==='rainbow'?`hsl(${(timeS*300+p.x)%360},95%,72%)`:p.col;
+    ctx.strokeText(p.txt,p.x,yy); ctx.fillText(p.txt,p.x,yy);
+    ctx.restore();
+  }
+  pops=pops.filter(p=>p.t<70);
+}
+// A message across the top of the screen
+const bannerEl=document.getElementById('banner');
+let bannerT=0;
+function banner(txt, cls='', frames=150) { bannerEl.textContent=txt; bannerEl.className='show '+cls; bannerT=frames; }
+function hideBanner() { bannerT=0; bannerEl.className=''; }
+function sparkle(ctx, x, y, s, col) {
+  ctx.fillStyle=col;
+  ctx.beginPath();
+  ctx.moveTo(x,y-s); ctx.quadraticCurveTo(x,y,x+s,y);
+  ctx.quadraticCurveTo(x,y,x,y+s); ctx.quadraticCurveTo(x,y,x-s,y);
+  ctx.quadraticCurveTo(x,y,x,y-s); ctx.fill();
 }
 
 // ─── PHYSICS ──────────────────────────────────────────────────────────────────
@@ -349,11 +982,25 @@ function makePoop(x, y, w, targetY) {
   for (let i=0;i<6;i++) {
     specks.push({x:(Math.random()-.5)*w*0.9, y:(Math.random()-.5)*w*0.4, r:w*(0.025+Math.random()*0.045)});
   }
+  // rain slowly washes a drip or two down the glass after it lands
+  const drips=[];
+  const nd=1+Math.floor(Math.random()*2);
+  for (let i=0;i<nd;i++) {
+    drips.push({x:(Math.random()-.5)*w*0.9, len:w*(0.5+Math.random()*0.9),
+                wd:w*(0.07+Math.random()*0.05), k:0, delay:Math.random()*60});
+  }
   return {id:nextId++, x, y, w, vy:3+Math.random()*3, landed:false, opacity:0, scale:.2,
-          landTimer:0, angle:(Math.random()-.5)*.4, targetY, lobes, sat, specks};
+          landTimer:0, angle:(Math.random()-.5)*.4, targetY, lobes, sat, specks, drips};
 }
 
+function ensurePlace() {
+  if (paintedPlace === place()) return;
+  buildBackground();
+  lamps = []; oncoming = []; spray = []; brake.v = 0; brake.target = 0;
+  setRainVol();
+}
 function startLevel() {
+  ensurePlace();
   const cfg=lvlCfg(level);
   drops=[]; poops=[]; microDrops=[]; mergeAnims=[]; splitAnims=[]; dragging=null;
   player=createDrop(W/2,H/2,R_TINY+2,'player');
@@ -371,7 +1018,12 @@ function startLevel() {
     e.opacity=1; e.scale=1; e.speedMult=cfg.speedMult; drops.push(e);
   }
   invTimer=120; spawnT=0; poopT=0;
-  levelEl.textContent=`Level ${level}`;
+  rainbow=null; frenzy=0; enemyQueue=0; respawnT=0; pops=[];
+  rainbowT=(level===1||Math.random()<0.65) ? 60*(18+Math.random()*10) : Infinity;
+  rainbowMissed=false;
+  wiper.state='idle'; scheduleWiper(true); hideBanner();
+  banner(`${place().emoji} ${place().name}`,'',140);
+  levelEl.textContent=`Level ${level} · ${place().name}`;
   updateHUD();
 }
 
@@ -423,8 +1075,8 @@ function drawDrop(ctx, drop) {
   // Contact shadow on the glass
   ctx.save();
   ctx.globalAlpha=alpha*0.8;
-  const sh=ctx.createRadialGradient(x+r*0.08,y+r*0.14,r*0.3,x+r*0.08,y+r*0.14,r*1.18);
-  sh.addColorStop(0,'rgba(8,14,20,0.15)');
+  const sh=ctx.createRadialGradient(x+r*0.06,y+r*0.16,r*0.7,x+r*0.06,y+r*0.16,r*1.18);
+  sh.addColorStop(0,'rgba(8,14,20,0.22)');
   sh.addColorStop(1,'rgba(8,14,20,0)');
   ctx.fillStyle=sh;
   ctx.beginPath(); ctx.arc(x+r*0.08,y+r*0.14,r*1.18,0,Math.PI*2); ctx.fill();
@@ -437,21 +1089,25 @@ function drawDrop(ctx, drop) {
   ctx.scale(scl,scl);
 
   // Player halo — the one non-photoreal touch, so Ruth can always find herself
+  // (with rainbow power her glow and ring cycle through the rainbow)
+  const pc = frenzy>0 ? `hsla(${(timeS*240)%360},95%,62%,` : 'rgba(255,95,175,';
+  const scared = isE && frenzy>0;
   if (isP) {
-    const hr=Math.max(r*2.1, 30);   // visible halo even while the drop is tiny
-    const pu=0.30+0.14*Math.sin(timeS*3.2);   // gentle breathing so she's easy to spot
-    const gl=ctx.createRadialGradient(0,0,r*0.7,0,0,hr);
-    gl.addColorStop(0,`rgba(255,170,205,${pu})`);
-    gl.addColorStop(0.55,`rgba(255,150,195,${pu*0.45})`);
-    gl.addColorStop(1,'rgba(255,130,185,0)');
+    const hr=Math.max(r*2.8, 58)*(frenzy>0?1.25:1);   // big halo even while the drop is tiny
+    const pu=0.72+0.18*Math.sin(timeS*3.2);   // breathing glow so she's easy to spot
+    const gl=ctx.createRadialGradient(0,0,r*0.6,0,0,hr);
+    gl.addColorStop(0,`${pc}${pu})`);
+    gl.addColorStop(0.5,`${pc}${pu*0.6})`);
+    gl.addColorStop(1,`${pc}0)`);
     ctx.fillStyle=gl; ctx.beginPath(); ctx.arc(0,0,hr,0,Math.PI*2); ctx.fill();
   }
   // Enemy menace: faint cold-red breath around the drop
   if (isE) {
+    const ac=scared?'60,130,255':'200,20,30';
     const au=ctx.createRadialGradient(0,0,r*0.85,0,0,r*1.5);
-    au.addColorStop(0,'rgba(200,20,30,0)');
-    au.addColorStop(0.6,'rgba(200,20,30,0.10)');
-    au.addColorStop(1,'rgba(200,20,30,0)');
+    au.addColorStop(0,`rgba(${ac},0)`);
+    au.addColorStop(0.6,`rgba(${ac},${scared?0.22:0.10})`);
+    au.addColorStop(1,`rgba(${ac},0)`);
     ctx.fillStyle=au; ctx.beginPath(); ctx.arc(0,0,r*1.5,0,Math.PI*2); ctx.fill();
   }
 
@@ -459,74 +1115,145 @@ function drawDrop(ctx, drop) {
   ctx.save();
   ctx.clip();
 
-  // Lens refraction: flipped, brightened view of the world behind the glass.
-  // Drawn slightly translucent so the blurred backdrop bleeds through — water,
-  // not marble.
-  const K=1.9, s=r*K;
-  let sx=(x-s)*DPR, sy=(y-s)*DPR, sw=2*s*DPR;
+  // Lens refraction: a real drop is a strong little lens — it shows a shrunken,
+  // upside-down, fairly sharp picture of a wide patch of the world behind it.
+  const K=2.7, s=r*K;
+  let sx=(x-s)*RS, sy=(y-s*0.92)*RS, sw=2*s*RS;
   sx=Math.max(0,Math.min(refractCanvas.width - sw, sx));
   sy=Math.max(0,Math.min(refractCanvas.height - sw, sy));
   ctx.save();
   ctx.rotate(Math.PI);
-  ctx.globalAlpha*=0.9;
-  const dr=r*1.5;
+  ctx.globalAlpha*=0.97;
+  const dr=r*1.14;
   ctx.drawImage(refractCanvas, sx, sy, sw, sw, -dr, -dr*ey, dr*2, dr*2*ey);
   ctx.restore();
 
-  // Edge shading: dark rim inside the lens
-  const eg=ctx.createRadialGradient(0,0,r*0.5,0,0,r*1.1);
-  eg.addColorStop(0,'rgba(10,18,28,0)');
-  eg.addColorStop(0.78,'rgba(10,18,28,0.04)');
-  eg.addColorStop(1,'rgba(10,18,28,0.34)');
+  // Edge shading: a thick dark band inside the rim (light bent away at the
+  // steep edges), heavier along the top
+  const eg=ctx.createRadialGradient(0,r*0.16,r*0.3,0,r*0.04,r*1.08);
+  eg.addColorStop(0,'rgba(6,12,20,0)');
+  eg.addColorStop(0.62,'rgba(6,12,20,0.08)');
+  eg.addColorStop(0.86,'rgba(6,12,20,0.40)');
+  eg.addColorStop(1,'rgba(6,12,20,0.64)');
   ctx.fillStyle=eg; ctx.fillRect(-r*1.6,-r*1.6,r*3.2,r*3.2);
 
-  // Bright pool low in the drop (refracted sky collects at the bottom)
-  const bp=ctx.createRadialGradient(0,r*0.42,0,0,r*0.42,r*0.75);
-  bp.addColorStop(0,'rgba(255,255,255,0.13)');
-  bp.addColorStop(1,'rgba(255,255,255,0)');
-  ctx.fillStyle=bp; ctx.fillRect(-r,-r*0.2,r*2,r*1.6);
+  // Caustic: light focused into a bright crescent along the inside bottom edge
+  if (r>=4) {
+    const cg=ctx.createLinearGradient(-r*0.8,0,r*0.8,0);
+    cg.addColorStop(0,'rgba(255,250,238,0)');
+    cg.addColorStop(0.5,'rgba(255,250,238,1)');
+    cg.addColorStop(1,'rgba(255,250,238,0)');
+    ctx.strokeStyle=cg; ctx.lineCap='round';
+    ctx.globalAlpha*=0.13; ctx.lineWidth=r*0.24;        // wide soft glow...
+    ctx.beginPath(); ctx.ellipse(0,r*0.02,r*0.72,r*0.76*ey*1.05,0,Math.PI*0.22,Math.PI*0.78); ctx.stroke();
+    ctx.globalAlpha*=2.2; ctx.lineWidth=r*0.07;         // ...with a brighter core
+    ctx.stroke();
+    ctx.globalAlpha/=0.13*2.2;
+  }
 
-  // Fresnel sheen across the top
-  const fs=ctx.createLinearGradient(0,-r,0,r*0.2);
-  fs.addColorStop(0,'rgba(255,255,255,0.10)');
+  // Faint sheen across the top
+  const fs=ctx.createLinearGradient(0,-r,0,r*0.1);
+  fs.addColorStop(0,'rgba(255,255,255,0.07)');
   fs.addColorStop(1,'rgba(255,255,255,0)');
-  ctx.fillStyle=fs; ctx.fillRect(-r*1.2,-r*1.2,r*2.4,r*1.5);
+  ctx.fillStyle=fs; ctx.fillRect(-r*1.2,-r*1.2,r*2.4,r*1.4);
 
-  // Type tint inside the lens — subtle
+  // Type tint inside the lens. Ruth's drop is clearly rose-pink water, so it
+  // stands out from every clear drop at a glance; enemies stay subtle.
   if (isP) {
-    const tg=ctx.createRadialGradient(0,0,0,0,0,r);
-    tg.addColorStop(0,'rgba(255,150,195,0.09)');
-    tg.addColorStop(1,'rgba(255,120,175,0.03)');
+    const tg=ctx.createRadialGradient(0,-r*0.2,0,0,0,r);
+    tg.addColorStop(0,'rgba(255,130,190,0.42)');
+    tg.addColorStop(1,'rgba(240,70,150,0.6)');
     ctx.fillStyle=tg; ctx.fillRect(-r,-r*1.4,r*2,r*2.8);
   } else if (isE) {
-    // danger lives at the edge: red ring hugging the rim, natural centre
+    // danger lives at the edge: red ring hugging the rim, natural centre.
+    // Scared hunters turn blue, flashing white as the rainbow power runs out.
+    const flash=scared && frenzy<90 && Math.floor(frenzy/8)%2===0;
+    const ec=!scared?'200,15,30':flash?'235,240,255':'50,120,255';
     const tg=ctx.createRadialGradient(0,0,r*0.45,0,0,r*1.05);
-    tg.addColorStop(0,'rgba(200,15,30,0)');
-    tg.addColorStop(0.72,'rgba(200,15,30,0.07)');
-    tg.addColorStop(1,'rgba(190,10,25,0.42)');
+    tg.addColorStop(0,`rgba(${ec},${scared?0.12:0})`);
+    tg.addColorStop(0.72,`rgba(${ec},${scared?0.22:0.07})`);
+    tg.addColorStop(1,`rgba(${ec},${scared?0.55:0.42})`);
+    ctx.fillStyle=tg; ctx.fillRect(-r*1.4,-r*1.4,r*2.8,r*2.8);
+  } else if (type==='rainbow') {
+    const tg=ctx.createLinearGradient(-r*Math.cos(timeS),-r*Math.sin(timeS),r*Math.cos(timeS),r*Math.sin(timeS));
+    for (let i=0;i<=6;i++) tg.addColorStop(i/6,`hsla(${i*60},95%,62%,0.42)`);
     ctx.fillStyle=tg; ctx.fillRect(-r*1.4,-r*1.4,r*2.8,r*2.8);
   }
   ctx.restore(); // unclip
 
-  // Rim line
+  // Rim line: dark across the top, catching light along the bottom
   blobPath(ctx,drop);
-  ctx.strokeStyle=isE?'rgba(90,5,15,0.6)':isP?'rgba(90,25,55,0.5)':'rgba(8,18,28,0.55)';
-  ctx.lineWidth=Math.max(0.7,r*0.05);
+  const rg=ctx.createLinearGradient(0,-r,0,r);
+  rg.addColorStop(0,scared?'rgba(15,40,110,0.75)':isE?'rgba(90,5,15,0.75)':isP?'rgba(90,25,55,0.6)':'rgba(4,10,18,0.7)');
+  rg.addColorStop(0.6,scared?'rgba(15,40,110,0.4)':isE?'rgba(90,5,15,0.4)':'rgba(4,10,18,0.3)');
+  rg.addColorStop(1,'rgba(232,240,250,0.45)');
+  ctx.strokeStyle=rg;
+  ctx.lineWidth=Math.max(0.7,r*0.045);
   ctx.stroke();
 
-  // Specular highlights: main upper-left + faint counter-light lower-right
+  // Specular highlights: a soft glint with a crisp hot core (what makes water
+  // read as wet), plus a faint counter-light lower-right
   if (r>=4) {
     ctx.save();
-    ctx.translate(-r*0.42,-r*0.48); ctx.rotate(-0.6);
-    const hs=ctx.createRadialGradient(0,0,0,0,0,r*0.34);
-    hs.addColorStop(0,'rgba(255,255,255,0.85)');
-    hs.addColorStop(0.5,'rgba(255,255,255,0.25)');
+    ctx.translate(-r*0.36,-r*0.45); ctx.rotate(-0.55);
+    const hs=ctx.createRadialGradient(0,0,0,0,0,r*0.36);
+    hs.addColorStop(0,'rgba(255,255,255,0.7)');
+    hs.addColorStop(0.45,'rgba(255,255,255,0.2)');
     hs.addColorStop(1,'rgba(255,255,255,0)');
     ctx.fillStyle=hs;
-    ctx.beginPath(); ctx.ellipse(0,0,r*0.30,r*0.16,0,0,Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(0,0,r*0.34,r*0.19,0,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,0.95)';
+    ctx.beginPath(); ctx.ellipse(0,0,r*0.13,r*0.065,0,0,Math.PI*2); ctx.fill();
     ctx.restore();
-    ctx.fillStyle='rgba(255,255,255,0.18)';
-    ctx.beginPath(); ctx.ellipse(r*0.35,r*0.5,r*0.14,r*0.07,0.5,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,0.22)';
+    ctx.beginPath(); ctx.ellipse(r*0.38,r*0.46,r*0.10,r*0.05,0.6,0,Math.PI*2); ctx.fill();
+  } else {
+    ctx.fillStyle='rgba(255,255,255,0.75)';
+    ctx.beginPath(); ctx.arc(-r*0.3,-r*0.35,r*0.28,0,Math.PI*2); ctx.fill();
+  }
+
+  // Ruth's drop also wears a bright pink outline with a white inner edge,
+  // plus a little sparkle circling it, so it never blends in with the rain
+  if (isP) {
+    const ring=Math.max(r*1.16, r+8);   // roomy ring even while the drop is tiny
+    ctx.lineWidth=Math.max(3.5, r*0.12);
+    ctx.strokeStyle=pc+'0.95)';
+    ctx.beginPath(); ctx.arc(0,r*0.03,ring,0,Math.PI*2); ctx.stroke();
+    if (frenzy>0) {   // rainbow timer: an arc that shrinks as the power runs out
+      const tr=ring+Math.max(14, r*0.3);
+      ctx.lineWidth=5; ctx.lineCap='round';
+      ctx.strokeStyle=`hsla(${(timeS*240+180)%360},95%,65%,0.95)`;
+      ctx.beginPath(); ctx.arc(0,r*0.03,tr,-Math.PI/2,-Math.PI/2+TAU*frenzy/frenzyMax); ctx.stroke();
+      ctx.lineCap='butt';
+    }
+    ctx.lineWidth=Math.max(1, r*0.035);
+    ctx.strokeStyle='rgba(255,240,248,0.85)';
+    ctx.beginPath(); ctx.arc(0,r*0.03,ring-Math.max(2, r*0.07),0,Math.PI*2); ctx.stroke();
+    const a=timeS*1.8, sr=ring+Math.max(5, r*0.18);
+    const sx=Math.cos(a)*sr, sy=Math.sin(a)*sr+r*0.03, ss=Math.max(6, r*0.2);
+    ctx.fillStyle='rgba(255,255,255,0.95)';
+    ctx.beginPath();
+    ctx.moveTo(sx,sy-ss); ctx.quadraticCurveTo(sx,sy,sx+ss,sy);
+    ctx.quadraticCurveTo(sx,sy,sx,sy+ss); ctx.quadraticCurveTo(sx,sy,sx-ss,sy);
+    ctx.quadraticCurveTo(sx,sy,sx,sy-ss); ctx.fill();
+  }
+
+  // Scared hunters get wide eyes looking away from Ruth, and a wobbly mouth
+  if (scared) {
+    const lx=drop.fx||0, ly=drop.fy||0;
+    for (const s of [-1,1]) {
+      ctx.fillStyle='rgba(255,255,255,0.95)';
+      ctx.beginPath(); ctx.ellipse(s*r*0.27,-r*0.12,r*0.17,r*0.23,0,0,TAU); ctx.fill();
+      ctx.fillStyle='#14203a';
+      ctx.beginPath(); ctx.arc(s*r*0.27+lx*r*0.07,-r*0.12+ly*r*0.09,r*0.08,0,TAU); ctx.fill();
+    }
+    ctx.strokeStyle='rgba(255,255,255,0.9)'; ctx.lineWidth=Math.max(1.5,r*0.06); ctx.lineJoin='round';
+    ctx.beginPath();
+    for (let i=0;i<=6;i++) {
+      const mx=-r*0.3+r*0.6*i/6, my=r*0.33+((i%2)?-1:1)*r*0.05*(1+0.3*Math.sin(timeS*20));
+      i?ctx.lineTo(mx,my):ctx.moveTo(mx,my);
+    }
+    ctx.stroke();
   }
 
   ctx.restore();
@@ -535,13 +1262,14 @@ function drawDrop(ctx, drop) {
 function drawMicroDrop(ctx, m) {
   ctx.save();
   ctx.globalAlpha=m.opacity;
-  ctx.fillStyle='rgba(200,218,230,0.14)';
-  ctx.beginPath(); ctx.arc(m.x,m.y,m.r,0,Math.PI*2); ctx.fill();
-  ctx.strokeStyle='rgba(10,20,30,0.38)';
-  ctx.lineWidth=0.6;
-  ctx.stroke();
-  ctx.fillStyle='rgba(240,248,255,0.55)';
-  ctx.beginPath(); ctx.arc(m.x-m.r*0.35,m.y-m.r*0.4,m.r*0.35,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(8,16,24,0.42)';
+  ctx.beginPath(); ctx.arc(m.x,m.y+m.r*0.12,m.r,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(205,220,232,0.40)';
+  ctx.beginPath(); ctx.arc(m.x,m.y,m.r*0.78,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(255,252,244,0.35)';
+  ctx.beginPath(); ctx.arc(m.x,m.y+m.r*0.42,m.r*0.36,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,0.85)';
+  ctx.beginPath(); ctx.arc(m.x-m.r*0.32,m.y-m.r*0.36,m.r*0.3,0,Math.PI*2); ctx.fill();
   ctx.restore();
 }
 
@@ -551,31 +1279,69 @@ function drawPoop(ctx, p) {
   ctx.globalAlpha=p.opacity*.92;
   ctx.translate(p.x,p.y); ctx.rotate(p.angle); ctx.scale(p.scale,p.scale);
   const w=p.w;
-  // chalky white splat: irregular lobed outline, squashed flat
+  // watery drips running down from the splat (drawn first, so they sit under it)
+  for (const d of p.drips) {
+    const L=d.len*d.k; if (L<1) continue;
+    const top=w*0.12, hw=d.wd/2;
+    const g=ctx.createLinearGradient(0,top,0,top+L);
+    g.addColorStop(0,'rgba(228,225,214,0.85)');
+    g.addColorStop(1,'rgba(214,212,200,0.55)');
+    ctx.fillStyle=g;
+    ctx.beginPath();
+    ctx.moveTo(d.x-hw,top);
+    ctx.quadraticCurveTo(d.x-hw*0.55,top+L*0.6,d.x-hw*0.6,top+L);
+    ctx.arc(d.x,top+L,hw*0.6+0.4,Math.PI,0,true);
+    ctx.quadraticCurveTo(d.x+hw*0.55,top+L*0.6,d.x+hw,top);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,0.5)';
+    ctx.beginPath(); ctx.arc(d.x-hw*0.2,top+L-hw*0.15,Math.max(0.5,hw*0.22),0,Math.PI*2); ctx.fill();
+  }
+  // soft wet shadow under the splat
+  ctx.save(); ctx.scale(1,0.55);
+  const shg=ctx.createRadialGradient(w*0.04,w*0.12,w*0.6,w*0.04,w*0.12,w*1.08);
+  shg.addColorStop(0,'rgba(20,24,28,0.16)');
+  shg.addColorStop(1,'rgba(20,24,28,0)');
+  ctx.fillStyle=shg;
+  ctx.beginPath(); ctx.arc(w*0.04,w*0.12,w*1.08,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+  // chalky white splat: irregular lobed outline, squashed flat, lit from above
   const N=p.lobes.length;
   ctx.save(); ctx.scale(1,0.55);
-  ctx.fillStyle='rgba(229,225,214,0.9)';
+  const sg=ctx.createRadialGradient(-w*0.25,-w*0.35,w*0.05,0,0,w*1.15);
+  sg.addColorStop(0,'rgba(248,246,238,0.96)');
+  sg.addColorStop(0.6,'rgba(228,224,212,0.93)');
+  sg.addColorStop(1,'rgba(184,180,166,0.92)');
+  ctx.fillStyle=sg;
   ctx.beginPath();
   const px=(i)=>Math.cos((i/N)*Math.PI*2)*w*p.lobes[i%N];
   const py=(i)=>Math.sin((i/N)*Math.PI*2)*w*p.lobes[i%N];
   ctx.moveTo((px(0)+px(N-1))/2,(py(0)+py(N-1))/2);
   for (let i=0;i<N;i++) ctx.quadraticCurveTo(px(i),py(i),(px(i)+px((i+1)%N))/2,(py(i)+py((i+1)%N))/2);
   ctx.closePath(); ctx.fill();
+  ctx.strokeStyle='rgba(120,116,98,0.35)'; ctx.lineWidth=w*0.035; ctx.stroke();
   ctx.restore();
   // satellite splashes
-  ctx.fillStyle='rgba(226,222,210,0.8)';
-  for (const s of p.sat) { ctx.beginPath(); ctx.ellipse(s.x,s.y,s.r,s.r*s.e,s.a,0,Math.PI*2); ctx.fill(); }
-  // brown smear centre
-  ctx.fillStyle='rgba(118,94,58,0.7)';
-  ctx.beginPath(); ctx.ellipse(-w*.06,w*.02,w*.34,w*.16,-0.15,0,Math.PI*2); ctx.fill();
-  ctx.fillStyle='rgba(96,74,44,0.55)';
-  ctx.beginPath(); ctx.ellipse(w*.14,-w*.05,w*.2,w*.11,0.3,0,Math.PI*2); ctx.fill();
+  for (const s of p.sat) {
+    ctx.fillStyle='rgba(120,116,98,0.3)';
+    ctx.beginPath(); ctx.ellipse(s.x+s.r*0.15,s.y+s.r*0.2,s.r,s.r*s.e,s.a,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='rgba(232,228,216,0.88)';
+    ctx.beginPath(); ctx.ellipse(s.x,s.y,s.r,s.r*s.e,s.a,0,Math.PI*2); ctx.fill();
+  }
+  // dark olive-brown middle with a muddy green-grey fringe
+  ctx.fillStyle='rgba(122,118,84,0.45)';
+  ctx.beginPath(); ctx.ellipse(-w*.04,w*.02,w*.44,w*.22,-0.15,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(66,60,40,0.82)';
+  ctx.beginPath(); ctx.ellipse(-w*.06,w*.02,w*.32,w*.15,-0.15,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(48,44,30,0.7)';
+  ctx.beginPath(); ctx.ellipse(w*.14,-w*.05,w*.19,w*.10,0.3,0,Math.PI*2); ctx.fill();
   // dark specks
-  ctx.fillStyle='rgba(58,44,28,0.8)';
+  ctx.fillStyle='rgba(40,34,22,0.85)';
   for (const s of p.specks) { ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill(); }
-  // wet gloss
+  // wet gloss: soft sheen plus a crisp glint
   ctx.fillStyle='rgba(255,255,255,0.22)';
-  ctx.beginPath(); ctx.ellipse(-w*.18,-w*.16,w*.26,w*.08,-0.2,0,Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(-w*.2,-w*.17,w*.28,w*.08,-0.2,0,Math.PI*2); ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,0.75)';
+  ctx.beginPath(); ctx.ellipse(-w*.24,-w*.19,w*.08,w*.025,-0.2,0,Math.PI*2); ctx.fill();
   ctx.restore();
 }
 
@@ -613,7 +1379,16 @@ function stepDrop(d) {
   }
   // Enemies hunt the nearest smaller drop — but only ones they can "smell",
   // and never a player who is still in respawn grace
-  if (d.type==='enemy' && gameState==='playing') {
+  if (d.type==='enemy' && gameState==='playing' && frenzy>0 && player) {
+    const dx=d.x-player.x, dy=d.y-player.y, dist=Math.max(1,Math.hypot(dx,dy));
+    d.fx=dx/dist; d.fy=dy/dist;
+    if (dist<460) {
+      const a=0.16*d.speedMult;
+      d.vx+=d.fx*a; d.vy+=d.fy*a - netForce(d.r)*d.speedMult;   // scared drops don't slide down
+      const sp=Math.hypot(d.vx,d.vy), cap=1.7*d.speedMult;
+      if (sp>cap) { d.vx*=cap/sp; d.vy*=cap/sp; }
+    }
+  } else if (d.type==='enemy' && gameState==='playing') {
     const SNIFF=250;
     let tgt=null, best=SNIFF;
     for (const o of drops) {
@@ -636,7 +1411,8 @@ function stepDrop(d) {
   if (d.x-d.r<0) { d.x=d.r; d.vx*=-.4; }
   if (d.x+d.r>W) { d.x=W-d.r; d.vx*=-.4; }
   // only the player is bound to the glass vertically — ambient drops may exit
-  if (d===player) {
+  // (scared hunters stay on the glass too, so there's something to chase)
+  if (d===player || (d.type==='enemy' && frenzy>0 && d.y>0)) {
     if (d.y-d.r<0) { d.y=d.r; d.vy*=-.2; }
     if (d.y+d.r>H) { d.y=H-d.r; d.vy*=-.2; }
   }
@@ -667,20 +1443,35 @@ function attraction() {
 function checkEating() {
   if (!player) return;
   const kill=new Set();
+  let ateR=0;
   for (const d of drops) {
     if (d===player||kill.has(d.id)) continue;
     const dist=Math.hypot(player.x-d.x,player.y-d.y);
     if (dist>(player.r+d.r)*MERGE_D) continue;
-    if (d.type==='enemy' && d.r>player.r*.9) {
+    if (d.type==='enemy' && frenzy>0) {
+      // rainbow power: gobble the hunter (it comes back once the power is over)
+      player.r=areaR(Math.PI*player.r*player.r+Math.PI*d.r*d.r*0.08);
+      player.pulse=1;
+      mergeAnims.push({x:player.x,y:player.y,r:player.r,t:0,duration:30});
+      kill.add(d.id); enemyQueue++;
+      sfx.chomp();
+      pop(d.x, d.y-d.r-10, ['Gotcha!','Chomp!','Yum!'][Math.floor(Math.random()*3)], 'rainbow', 24);
+    } else if (d.type==='enemy' && d.r>player.r*.9) {
       if (invTimer<=0) loseLife(); return;
     } else if (d.type==='neutral' || d.r<=player.r*1.05) {
       player.r=areaR(Math.PI*player.r*player.r+Math.PI*d.r*d.r);
       player.pulse=1;
       mergeAnims.push({x:player.x,y:player.y,r:player.r,t:0,duration:30});
       kill.add(d.id);
+      ateR=Math.max(ateR,d.r);
     }
   }
   drops=drops.filter(d=>!kill.has(d.id));
+  if (ateR>0) {
+    const c=sfx.eat(ateR);
+    const cheer={3:'Nice!',5:'Wow!',7:'Super!',10:'Amazing!'}[c];
+    if (cheer) pop(player.x, player.y-player.r-24, cheer, '#fff2a8', 22);
+  }
   // sip up micro-droplet trails
   const before=microDrops.length;
   microDrops=microDrops.filter(m=>{
@@ -704,6 +1495,7 @@ function checkNeutralMerges() {
       if (big.type!=='enemy'&&small.type==='enemy') continue;
       if (big.type==='enemy'&&big.r<small.r*0.8) continue;
       if (big.type==='enemy'&&big.r>lvlCfg(level).targetR*0.85) continue; // enemies can't snowball forever
+      if (big.type==='neutral'&&small.type==='neutral'&&big.r>=R_LARGE) continue; // nor can clear drops
       big.r=areaR(Math.PI*big.r*big.r+Math.PI*small.r*small.r);
       big.pulse=0.6;
       kill.add(small.id);
@@ -720,6 +1512,8 @@ function checkPoop() {
     const dy=(player.y-p.y)/(p.w*.55+player.r);
     if (dx*dx+dy*dy>1) continue;
     splitAnims.push({x:player.x,y:player.y,r:player.r,t:0,duration:35});
+    sfx.squish();
+    pop(player.x, player.y-player.r-20, 'Splat!', '#e8dcc0', 22);
     const oldR=player.r;
     player.r=Math.max(R_TINY+1,oldR*.62);
     const fragR=areaR(Math.PI*oldR*oldR-Math.PI*player.r*player.r);
@@ -738,6 +1532,7 @@ function checkPoop() {
 function loseLife() {
   lives--;
   updateHUD();
+  if (lives<=0) sfx.lose(); else sfx.hurt();
   if (lives<=0) {
     gameState='gameover';
     showOverlay('Game Over 😢','The rain washed you away...','Try Again');
@@ -754,6 +1549,7 @@ function loseLife() {
       if (nearest>bestScore) { bestScore=nearest; bx=cx; by=cy; }
     }
     player.r=R_TINY+2; player.x=bx; player.y=by; player.vx=0; player.vy=0;
+    player.lx=undefined;   // a respawn is a jump, not a wipe across the glass
     invTimer=180;
   }
 }
@@ -762,12 +1558,15 @@ function checkWin() {
   if (!player||gameState!=='playing') return;
   if (player.r>=lvlCfg(level).targetR) {
     gameState='sliding';   // the fattened drop breaks loose and streaks away
+    sfx.win(); hideBanner();
+    wiper.state='idle'; rainbow=null; frenzy=0;
     dragging=null;
     player.vx=0;
   }
 }
 
 function showOverlay(title,msg,btn) {
+  hideBanner();
   overlayTitle.textContent=title;
   overlayMsg.innerHTML=msg.replace(/\n/g,'<br>');
   overlayBtn.textContent=btn;
@@ -775,11 +1574,234 @@ function showOverlay(title,msg,btn) {
 }
 
 overlayBtn.addEventListener('click',()=>{
+  audioInit();
   overlay.classList.add('hidden');
   if (gameState==='gameover') { lives=3; level=1; }
   gameState='playing';
   startLevel();
 });
+
+// ─── RAINBOW DROP ─────────────────────────────────────────────────────────────
+// Every so often a rainbow drop appears. Touching it gives Ruth 7 seconds of
+// rainbow power: the hunters get scared, run away, and she can gobble them up.
+// Hunters she eats (or the wiper sweeps off) come back a little later.
+const FRENZY_LEN=420;
+let rainbow=null, rainbowT=0, frenzy=0, frenzyMax=FRENZY_LEN, rainbowMissed=false, enemyQueue=0, respawnT=0;
+
+function spawnRainbow() {
+  let bx=W/2, by=H/2, best=-1;
+  for (let i=0;i<14;i++) {
+    const cx=W*0.12+Math.random()*W*0.76, cy=H*0.16+Math.random()*H*0.68;
+    if (player && Math.hypot(player.x-cx,player.y-cy)<160) continue;
+    let near=1e9;
+    for (const e of drops) if (e.type==='enemy') near=Math.min(near,Math.hypot(e.x-cx,e.y-cy));
+    const sc=Math.min(near,320)+Math.random()*60;
+    if (sc>best) { best=sc; bx=cx; by=cy; }
+  }
+  rainbow=createDrop(bx,by,14,'rainbow');
+  rainbow.y0=by; rainbow.t=0; rainbow.life=60*9;
+  banner('A rainbow drop! Grab it! 🌈','rainbow',120);
+}
+
+function updateRainbow() {
+  if (frenzy>0) {
+    frenzy--;
+    if (frenzy<=90 && frenzy>0 && frenzy%30===0) sfx.tick();
+    if (frenzy===0) pop(player.x, player.y-player.r-22, 'Power over!', '#ffd6e8', 17);
+  }
+  if (!rainbow) {
+    if (frenzy===0 && wiper.state==='idle' && --rainbowT<=0) spawnRainbow();
+  } else {
+    rainbow.t++; rainbow.life--;
+    rainbow.opacity=Math.min(1,rainbow.t/20); rainbow.scale=Math.min(1,0.3+rainbow.t/25);
+    rainbow.y=rainbow.y0+Math.sin(rainbow.t*0.06)*4;
+    rainbow.pulse*=0.9;
+    if (rainbow.life<=0) { rainbow=null; rainbowT=rainbowMissed ? Infinity : 60*(14+Math.random()*6); rainbowMissed=true; }
+    else if (player && Math.hypot(player.x-rainbow.x,player.y-rainbow.y)<player.r+rainbow.r*0.9) {
+      mergeAnims.push({x:rainbow.x,y:rainbow.y,r:rainbow.r*2,t:0,duration:30});
+      rainbow=null; rainbowT=Infinity;
+      frenzyMax=Math.max(240, FRENZY_LEN-(level-1)*45); frenzy=frenzyMax; invTimer=0;
+      sfx.power();
+      banner('Rainbow power! Chase them! 🌈','rainbow',150);
+    }
+  }
+  // hunters that were eaten or wiped away drift back in from the top, one at a time
+  if (enemyQueue>0 && frenzy===0 && wiper.state==='idle' && ++respawnT>=120) {
+    respawnT=0; enemyQueue--;
+    const r=R_MEDIUM+Math.random()*(R_LARGE-R_MEDIUM)+level*2;
+    let x=r+Math.random()*(W-r*2);
+    if (player && Math.abs(x-player.x)<180) x=(player.x<W/2)?W-r-Math.random()*W*0.3:r+Math.random()*W*0.3;
+    const e=createDrop(x,-r,r,'enemy');
+    e.vy=1.2; e.speedMult=lvlCfg(level).speedMult; drops.push(e);
+  }
+}
+
+function drawRainbow(ctx) {
+  const rb=rainbow; if (!rb) return;
+  const blink=rb.life<120 && Math.floor(rb.life/8)%2 ? 0.35 : 1;
+  const a=rb.opacity*blink, {x,y,r}=rb;
+  ctx.save(); ctx.globalAlpha=a;
+  const g=ctx.createRadialGradient(x,y,r*0.6,x,y,r*3.4);
+  g.addColorStop(0,`hsla(${(timeS*120)%360},100%,80%,0.6)`);
+  g.addColorStop(1,'rgba(255,255,255,0)');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(x,y,r*3.4,0,TAU); ctx.fill();
+  ctx.restore();
+  const keep=rb.opacity; rb.opacity=a; drawDrop(ctx,rb); rb.opacity=keep;
+  ctx.save(); ctx.globalAlpha=a; ctx.lineWidth=4.5; ctx.lineCap='butt';
+  const n=12, rr=r+9, rot=timeS*2.2;
+  for (let i=0;i<n;i++) {
+    ctx.strokeStyle=`hsl(${i*360/n},95%,62%)`;
+    ctx.beginPath(); ctx.arc(x,y,rr,rot+i*TAU/n,rot+(i+1)*TAU/n+0.03); ctx.stroke();
+  }
+  for (let k=0;k<3;k++) {
+    const an=-rot*1.4+k*TAU/3;
+    sparkle(ctx, x+Math.cos(an)*(rr+9), y+Math.sin(an)*(rr+9), 5+2*Math.sin(timeS*7+k), '#fff');
+  }
+  ctx.restore();
+}
+
+// ─── WIPER ────────────────────────────────────────────────────────────────────
+// Every half minute or so the windshield wiper sweeps across the glass from a
+// bottom corner, clearing fog, poop and drops. Two corners stay dry: the one
+// right by the wiper's base, and the far top corner it can't reach. Ruth gets a
+// warning, and those safe spots glow, so she has time to hide.
+const wiper={state:'idle', t:0, next:0, ang:0, prev:0, prev2:0, side:1, survived:true, refill:0};
+const WARN_LEN=150, SWEEP_HALF=48;
+
+function wiperGeo() {
+  const D=40, side=wiper.side;          // side 1: base at bottom-left; -1: bottom-right
+  const px=side>0?0:W, py=H+D;
+  const m=Math.min(W,H), tr=lvlCfg(level).targetR;
+  const rin=D+Math.max(m*0.24, tr*2.4+16);          // dry hub around the base
+  const far=Math.hypot(W,H+D);
+  const L=far-Math.max(m*0.3, tr*2.8+24);           // leaves the far corner dry
+  return {px,py,rin,L,far,side};
+}
+function wdir(g,a) { return [Math.cos(a)*g.side, -Math.sin(a)]; }
+function angOf(g,x,y) { return Math.atan2(g.py-y, (x-g.px)*g.side); }
+function isSafe(g,d) {
+  const dist=Math.hypot(d.x-g.px,d.y-g.py);
+  return dist+d.r*0.45<=g.rin || dist-d.r*0.45>=g.L;
+}
+function scheduleWiper(first) {
+  wiper.next = first ? 60*(16+Math.random()*5) : 60*(26-Math.min(level,6)*1.5+Math.random()*7);
+}
+const ease=u=>u<0.5?2*u*u:1-Math.pow(-2*u+2,2)/2;
+
+function updateWiper() {
+  const w=wiper;
+  if (w.state==='idle') {
+    if (w.refill>0) w.refill--;           // fresh rain refills the glass after a wipe
+    if (frenzy>0) return;                 // never spoil rainbow power
+    if (--w.next>0) return;
+    w.state='warn'; w.t=0; w.side=Math.random()<0.5?1:-1; w.ang=w.prev=w.prev2=0;
+    banner('Wiper coming! Hide in a glowing corner!','warn',WARN_LEN+10);
+    sfx.warn();
+    return;
+  }
+  w.t++;
+  w.prev2=w.prev; w.prev=w.ang;
+  if (w.state==='warn') {
+    w.ang = (w.t>60) ? Math.abs(Math.sin(w.t*0.35))*0.06 : 0;   // the blade twitches, getting ready
+    if (w.t===75) sfx.warn();
+    if (w.t>=WARN_LEN) { w.state='sweep'; w.t=0; w.survived=true; sfx.wiper(SWEEP_HALF*2/60); }
+    return;
+  }
+  // sweep: up to vertical and back down
+  const half=SWEEP_HALF;
+  w.ang = w.t<=half ? (Math.PI/2)*ease(w.t/half) : (Math.PI/2)*(1-ease(Math.min(1,(w.t-half)/half)));
+  const g=wiperGeo();
+  const a0=Math.min(w.prev,w.ang), a1=Math.max(w.prev,w.ang);
+  // clear the fog in the strip the blade just crossed
+  fCtx.globalCompositeOperation='destination-out'; fCtx.globalAlpha=0.92;
+  fCtx.beginPath();
+  for (let i=0;i<=6;i++) { const a=a0-0.01+(a1-a0+0.02)*i/6, [ux,uy]=wdir(g,a); fCtx.lineTo(g.px+ux*g.L,g.py+uy*g.L); }
+  for (let i=6;i>=0;i--) { const a=a0-0.01+(a1-a0+0.02)*i/6, [ux,uy]=wdir(g,a); fCtx.lineTo(g.px+ux*g.rin,g.py+uy*g.rin); }
+  fCtx.fill();
+  fCtx.globalCompositeOperation='source-over'; fCtx.globalAlpha=1;
+  const crossed=(x,y,r)=>{
+    const dist=Math.hypot(x-g.px,y-g.py);
+    if (dist+r<g.rin || dist-r>g.L) return false;
+    const a=angOf(g,x,y), tol=r/Math.max(dist,1);
+    return a>=a0-tol && a<=a1+tol;
+  };
+  // sweep away rain, hunters and poop
+  const kill=new Set();
+  for (const d of drops) {
+    if (d===player || !crossed(d.x,d.y,d.r)) continue;
+    kill.add(d.id);
+    if (d.type==='enemy') enemyQueue++;
+  }
+  if (kill.size) drops=drops.filter(d=>!kill.has(d.id));
+  microDrops=microDrops.filter(m=>!crossed(m.x,m.y,m.r));
+  for (const p of poops) if (crossed(p.x,p.y,p.w*0.8)) p.opacity=0;
+  // the blade leaves a few beads behind at its ends, like a real one
+  for (let k=0;k<2;k++) {
+    const [ux,uy]=wdir(g,w.ang), along=k?g.L-6-Math.random()*20:g.rin+6+Math.random()*20;
+    if (microDrops.length<160) microDrops.push({x:g.px+ux*along,y:g.py+uy*along,r:0.8+Math.random()*1.8,opacity:0.9,decay:0.002});
+  }
+  // and Ruth, if she isn't hiding
+  if (player && invTimer<=0 && !isSafe(g,player) && crossed(player.x,player.y,player.r*0.6)) {
+    w.survived=false;
+    splitAnims.push({x:player.x,y:player.y,r:player.r,t:0,duration:35});
+    player.r=Math.max(R_TINY+1, player.r*0.62);
+    player.vx=0; player.vy=0;
+    invTimer=100; dragging=null;
+    sfx.squish(); sfx.hurt();
+    pop(player.x, player.y-player.r-20, 'Wiped!', '#ffffff', 22);
+  }
+  if (w.t>=half*2) {
+    w.state='idle'; w.ang=w.prev=w.prev2=0; w.refill=420;
+    if (w.survived && player) { sfx.safe(); pop(player.x, player.y-player.r-22, 'Safe! ⭐', '#ffe680', 23); }
+    scheduleWiper(false);
+  }
+}
+
+function drawWiper(ctx) {
+  const w=wiper; if (w.state==='idle') return;
+  const g=wiperGeo();
+  // glowing safe corners
+  const pu=0.5+0.5*Math.sin(timeS*6);
+  ctx.save();
+  ctx.fillStyle=`rgba(150,255,190,${0.10+0.10*pu})`;
+  ctx.beginPath(); ctx.arc(g.px,g.py,g.rin,0,TAU); ctx.fill();
+  ctx.beginPath(); ctx.rect(0,0,W,H); ctx.arc(g.px,g.py,g.L,0,TAU); ctx.fill('evenodd');
+  ctx.setLineDash([10,9]); ctx.lineDashOffset=-timeS*30;
+  ctx.strokeStyle=`rgba(200,255,220,${0.55+0.35*pu})`; ctx.lineWidth=3;
+  ctx.beginPath(); ctx.arc(g.px,g.py,g.rin,0,TAU); ctx.stroke();
+  ctx.beginPath(); ctx.arc(g.px,g.py,g.L,0,TAU); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.font='bold 20px Georgia, serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.lineWidth=4; ctx.strokeStyle='rgba(20,40,30,0.55)'; ctx.fillStyle='rgba(235,255,240,0.95)';
+  const lab=(x,y)=>{ ctx.strokeText('Safe',x,y); ctx.fillText('Safe',x,y); };
+  const hubR=(g.rin-40)*0.5, ha=Math.PI/4;
+  lab(g.px+Math.cos(ha)*hubR*g.side*1.15, H-Math.sin(ha)*hubR*1.15);
+  const cx=g.side>0?W:0, d=(g.far-g.L)*0.5, ux=(g.px-cx)/g.far, uy=(g.py-0)/g.far;
+  lab(cx+ux*d*1.15, uy*d*1.15);
+  ctx.restore();
+  // the blade, with a little motion blur while it sweeps
+  if (w.state==='sweep') { drawBlade(ctx,g,w.prev2,0.18); drawBlade(ctx,g,w.prev,0.35); }
+  drawBlade(ctx,g,w.ang,1);
+}
+function drawBlade(ctx,g,a,al) {
+  const [ux,uy]=wdir(g,a), nx=-uy*g.side, ny=ux*g.side, off=7*g.side;
+  const P=(t,o)=>[g.px+ux*t+nx*o, g.py+uy*t+ny*o];
+  ctx.save(); ctx.globalAlpha=al; ctx.lineCap='round';
+  // arm: dark metal from the base to near the tip
+  ctx.strokeStyle='#1b2026'; ctx.lineWidth=7;
+  ctx.beginPath(); ctx.moveTo(...P(0,0)); ctx.lineTo(...P(g.L*0.97,0)); ctx.stroke();
+  // rubber blade just beside it, with a faint sheen and clips joining the two
+  ctx.strokeStyle='#0c0e10'; ctx.lineWidth=12;
+  ctx.beginPath(); ctx.moveTo(...P(g.rin,off)); ctx.lineTo(...P(g.L,off)); ctx.stroke();
+  ctx.strokeStyle='rgba(185,200,215,0.35)'; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(...P(g.rin+4,off-4*g.side)); ctx.lineTo(...P(g.L-4,off-4*g.side)); ctx.stroke();
+  ctx.strokeStyle='#2a3038'; ctx.lineWidth=5; ctx.lineCap='butt';
+  for (const f of [0.3,0.55,0.8]) {
+    const t=g.rin+(g.L-g.rin)*f;
+    ctx.beginPath(); ctx.moveTo(...P(t,0)); ctx.lineTo(...P(t,off)); ctx.stroke();
+  }
+  ctx.restore();
+}
 
 // ─── INPUT ────────────────────────────────────────────────────────────────────
 let ptrTrail=[];
@@ -832,7 +1854,8 @@ function frame() {
       if (player.y-player.r>H+20) {
         level++;
         gameState='levelup';
-        showOverlay(`Level ${level-1} Complete! 🎉`,`Your drop slid away down the glass!\nGet ready for level ${level}...`,`Level ${level} →`);
+        ensurePlace();   // the next place shows behind the message
+        showOverlay(`Level ${level-1} Complete! 🎉`,`Your drop slid away down the glass!\nNext stop: ${place().stop}! ${place().emoji}`,`Level ${level} →`);
       }
     }
 
@@ -847,9 +1870,10 @@ function frame() {
         p.y+=p.vy; p.vy*=.98;
         p.opacity=Math.min(1,p.opacity+.08);
         p.scale=Math.min(1,p.scale+.10);
-        if (p.y>=p.targetY) { p.y=p.targetY; p.landed=true; }
+        if (p.y>=p.targetY) { p.y=p.targetY; p.landed=true; sfx.plop(); }
       } else {
         p.landTimer=(p.landTimer||0)+1;
+        for (const d of p.drips) d.k=Math.max(0,Math.min(1,(p.landTimer-d.delay)/160));
         if (p.landTimer>180) p.opacity-=.008;
       }
     }
@@ -857,7 +1881,19 @@ function frame() {
 
     if (gameState==='playing') {
       spawnT++;
-      if (spawnT>100 && drops.filter(d=>d.type==='neutral').length<20) {
+      // never leave her without food: if fewer than 5 clear drops are smaller than her,
+      // fresh little ones bead up on the glass quickly, away from her and the hunters
+      const nSmall=player?drops.filter(d=>d.type==='neutral'&&d.r<player.r*0.9).length:9;
+      if (player && nSmall<5 && spawnT>25) {
+        spawnT=0;
+        const r=3+Math.random()*Math.max(1,Math.min(player.r*0.8,R_SMALL)-3);
+        let x=0,y=0;
+        for (let k=0;k<10;k++) {
+          x=r+Math.random()*(W-r*2); y=H*0.12+Math.random()*H*0.76;
+          if (drops.every(d=>(d!==player&&d.type!=='enemy')||Math.hypot(d.x-x,d.y-y)>d.r+70)) break;
+        }
+        drops.push(createDrop(x,y,r,'neutral'));
+      } else if (spawnT>(wiper.refill>0?20:100) && drops.filter(d=>d.type==='neutral').length<20) {
         spawnT=0;
         const r=randR(), nd=createDrop(r+Math.random()*(W-r*2),-r,r,'neutral');
         nd.vy=1.5+Math.random()*2;   // streaks in from the top of the glass
@@ -873,6 +1909,8 @@ function frame() {
       }
 
       drops=drops.filter(d=>d===player||(d.y+d.r>-20&&d.y-d.r<H+10));
+      updateRainbow();
+      updateWiper();
       checkEating();
       checkNeutralMerges();
       checkPoop();
@@ -889,7 +1927,20 @@ function frame() {
     splitAnims=splitAnims.filter(a=>{a.t++;return a.t<a.duration;});
   }
 
+  // Glass and the world outside keep living even on the title screen.
+  // The fog only changes every other frame — plenty for the eye, half the work.
+  frameNo++;
+  if (frameNo % 2 === 0) updateFog();
+  updateLights();
+
   // Draw
+  for (const a of impacts) {
+    a.t++;
+    const p=a.t/14;
+    dCtx.strokeStyle=`rgba(235,244,252,${(1-p)*0.35})`; dCtx.lineWidth=0.8;
+    dCtx.beginPath(); dCtx.arc(a.x,a.y,a.r*(1.2+p*3),0,Math.PI*2); dCtx.stroke();
+  }
+  impacts=impacts.filter(a=>a.t<14);
   for (const m of microDrops) drawMicroDrop(dCtx,m);
   for (const a of mergeAnims) {
     const p=a.t/a.duration;
@@ -903,7 +1954,11 @@ function frame() {
   }
   for (const p of poops) drawPoop(dCtx,p);
   const sorted=[...drops].sort((a,b)=>a===player?1:b===player?-1:a.r-b.r);
-  for (const d of sorted) drawDrop(dCtx,d);
+  for (const d of sorted) { if (d===player) drawRainbow(dCtx); drawDrop(dCtx,d); }
+  if (!player||!drops.includes(player)) drawRainbow(dCtx);
+  drawWiper(dCtx);
+  drawPops(dCtx);
+  if (bannerT>0 && --bannerT===0) hideBanner();
 
   requestAnimationFrame(frame);
 }
@@ -914,7 +1969,9 @@ frame();
 // debug/testing hook
 window.__rw=()=>({state:gameState,lives,level,
   player:player?{x:Math.round(player.x),y:Math.round(player.y),r:+player.r.toFixed(1)}:null,
-  drops:drops.length,micro:microDrops.length,poops:poops.length});
+  drops:drops.length,micro:microDrops.length,poops:poops.length,
+  enemies:drops.filter(d=>d.type==='enemy').length,
+  rainbow:!!rainbow,frenzy,wiper:wiper.state,audio:actx?actx.state:'none',place:place().name});
 
 // offline support on the deployed site only (never during local dev)
 if ('serviceWorker' in navigator && location.protocol==='https:') {
